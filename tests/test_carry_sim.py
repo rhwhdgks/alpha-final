@@ -169,3 +169,25 @@ def test_fixed_path_2x2_exact_zero_interaction():
         abs_tol=1e-3,
     )
     assert attr["FixedPath_IdleYield_pctInit"] > 0.0 and attr["FixedPath_MarginYield_pctInit"] > 0.0
+
+
+def test_empirical_rwa_yield_mode_exact_and_no_nan():
+    """Verify empirical RWA APY mode accrues exact yield and strictly rejects NaN (no bfill)."""
+    n = 100
+    S = np.full(n, 100.0)
+    F = np.full(n, 99.8)  # stays flat in idle cash
+    df = _make_hourly_df(S, S, F, F, rf=0.04)
+    emp_rate = np.full(n, 0.0365, dtype=float)
+    sp = CollateralSpec(name="Emp_BUIDL", idle_yield_mode="empirical", margin_yield_mode="zero", haircut=0.0, fee_drag_ann=0.0)
+    summary, _ = simulate_carry_p0_fixed(df, leverage=2.0, spec=sp, tier="low", rebal_hours=24.0, custom_idle_ann=emp_rate)
+    expected_nav = (1.0 + 0.0365 / 8760.0) ** n
+    assert math.isclose(summary["FinalNAV"], expected_nav, rel_tol=1e-4)
+
+    bad_rate = emp_rate.copy()
+    bad_rate[0] = np.nan
+    raised = False
+    try:
+        simulate_carry_p0_fixed(df, leverage=2.0, spec=sp, tier="low", rebal_hours=24.0, custom_idle_ann=bad_rate)
+    except ValueError:
+        raised = True
+    assert raised

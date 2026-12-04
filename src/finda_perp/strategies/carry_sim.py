@@ -139,17 +139,25 @@ def _resolve_hourly_rates(
     dtb3_ann: np.ndarray,
     spec: CollateralSpec,
     aave_ann: Optional[np.ndarray] = None,
+    custom_idle_ann: Optional[np.ndarray] = None,
+    custom_margin_ann: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Return (idle_rate_ann, margin_rate_ann) arrays strictly non-negative."""
     n = len(dtb3_ann)
 
-    def _one(mode: str, fixed_val: float) -> np.ndarray:
+    def _one(mode: str, fixed_val: float, custom_arr: Optional[np.ndarray]) -> np.ndarray:
         if mode == "zero":
             return np.zeros(n, dtype=float)
         if mode in ("tt", "rwusd"):
             return np.maximum(0.0, dtb3_ann - spec.fee_drag_ann)
         if mode == "bfusd":
             return np.full(n, max(0.0, fixed_val), dtype=float)
+        if mode == "empirical":
+            if custom_arr is None:
+                raise ValueError("custom_idle_ann / custom_margin_ann required for empirical yield mode")
+            if not np.all(np.isfinite(custom_arr)):
+                raise ValueError("Empirical yield series contains NaN (bfill forbidden)")
+            return np.maximum(0.0, custom_arr - spec.fee_drag_ann)
         if mode == "aave_proxy":
             if aave_ann is not None:
                 return np.where(
@@ -162,7 +170,10 @@ def _resolve_hourly_rates(
             return np.full(n, max(0.0, fixed_val), dtype=float)
         raise ValueError(f"Unknown yield mode: {mode}")
 
-    return _one(spec.idle_yield_mode, spec.fixed_idle_apr), _one(spec.margin_yield_mode, spec.fixed_margin_apr)
+    return (
+        _one(spec.idle_yield_mode, spec.fixed_idle_apr, custom_idle_ann),
+        _one(spec.margin_yield_mode, spec.fixed_margin_apr, custom_margin_ann),
+    )
 
 
 def simulate_carry_p0_fixed(
@@ -177,6 +188,8 @@ def simulate_carry_p0_fixed(
     cooldown_hours: float = 24.0,
     initial_wealth: float = 1.0,
     aave_ann: Optional[np.ndarray] = None,
+    custom_idle_ann: Optional[np.ndarray] = None,
+    custom_margin_ann: Optional[np.ndarray] = None,
 ) -> Tuple[dict, pd.DataFrame]:
     """Run P0-fixed long-spot / short-perp hourly carry simulation.
 
@@ -255,7 +268,13 @@ def simulate_carry_p0_fixed(
         pd.Series(dtb3),
     ).to_numpy(dtype=float)
 
-    r_idle_ann, r_margin_ann = _resolve_hourly_rates(dtb3, spec, aave_ann=aave_ann)
+    r_idle_ann, r_margin_ann = _resolve_hourly_rates(
+        dtb3,
+        spec,
+        aave_ann=aave_ann,
+        custom_idle_ann=custom_idle_ann,
+        custom_margin_ann=custom_margin_ann,
+    )
 
     # Portfolio state
     idle_cash = float(initial_wealth)

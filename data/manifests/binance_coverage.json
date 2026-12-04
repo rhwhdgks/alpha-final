@@ -2,6 +2,7 @@
   "audited_utc": "2026-12-04T03:49:23.998197+00:00",
   "active_tradfi_total": 251,
   "active_tradfi_equity": 209,
+  "non_trading_tradfi_equity": 0,
   "probe_dates": [
     "2026-04-15",
     "2026-06-15",
