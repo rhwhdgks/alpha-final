@@ -1,0 +1,286 @@
+{
+  "generated_utc": "2026-12-04T03:40:27.586953+00:00",
+  "notes": "Raw CSV files live in data/raw/ (gitignored) and are verified against these SHA-256 hashes.",
+  "rwa_onchain_and_rates": [
+    {
+      "relpath": "data/raw/rwa/extended_facility_daily_buffer.csv",
+      "bytes": 272885,
+      "sha256": "33511a0ba507272f4ad4da9017fa6282ec12a6da5ff7473df20bf089b826f72c"
+    },
+    {
+      "relpath": "data/raw/rwa/defillama_rwa_yields_daily.csv",
+      "bytes": 261719,
+      "sha256": "f71dcbba6f42d363a609303fcc00a7fbd107224d8067a9d945a94282a83894b4"
+    },
+    {
+      "relpath": "data/raw/rwa/nyfed_sofr_effr_2024_2026.csv",
+      "bytes": 27438,
+      "sha256": "e9a38e04b2e1041ddbe06a88c82f6faa70e9def1b5b65e559bb70c98ccfddd8a"
+    },
+    {
+      "relpath": "data/raw/rwa/treasury_bill_curve_2024_2026.csv",
+      "bytes": 41309,
+      "sha256": "09053f9a3dadbae3fd0f6b1a227a581c5683ee7c79f1010639c2b47d4bdeb928"
+    },
+    {
+      "relpath": "data/raw/rwa/aave_core_usdc_daily_2y.csv",
+      "bytes": 155867,
+      "sha256": "31d19693d27b3aa0c730670b31e667e8a9a883f04b13a5408f1fb0399b50ff5a"
+    },
+    {
+      "relpath": "data/raw/rwa/onchain_fund_aum_weekly.csv",
+      "bytes": 11579,
+      "sha256": "d26a68b61463ab548ee54a18d4b270e4228ba8f9807238d5879e2765e688ca57"
+    },
+    {
+      "relpath": "data/raw/rwa/track3_v2_ustb_proxy_audit.csv",
+      "bytes": 1115,
+      "sha256": "6b68c9d6d4e2bed17a43587fb11e95e85fc09e35f1d425dcbce0810e849769a4"
+    }
+  ],
+  "legacy_ps_market_cache": [
+    {
+      "relpath": "data/raw/legacy_ps/crypto_daily.csv",
+      "bytes": 260732,
+      "sha256": "95bf3e770bc6fa5c44d8225f5f55aa0f86a2599f1bd9de876c4389574df2f6fc"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/spy_daily.csv",
+      "bytes": 264545,
+      "sha256": "41c548bb454fad354d1dff75d1b7f244d008ead025cac9acbf2df4e13b1e8660"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/s0_spot_perp_daily.csv",
+      "bytes": 170598,
+      "sha256": "d3f0918af267a615329af9d3ec294872e9bc7b672f68043a7c6547403a1b0c23"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/treasury_etfs.csv",
+      "bytes": 180686,
+      "sha256": "e1f6102f7c5121237c0340339bb5bc0a0d52dd9b18de44cc85053122bfd51768"
+    }
+  ],
+  "binance_equity_perp_raw_cache_count": 44,
+  "binance_equity_perp_sample_files": [
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/COINUSDT_funding_full.csv",
+      "bytes": 44726,
+      "sha256": "f27dc780202f71fbad943b9eb2672a9c62e7f1063b885b7eac473749350a14b7"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/COINUSDT_mark1h_full.csv",
+      "bytes": 403312,
+      "sha256": "135b83a4cf6599cedeee63d4540c975e23f8d79868baab8b5ce1824ff2d11cd4"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/COINUSDT_trade1h_full.csv",
+      "bytes": 291759,
+      "sha256": "6f8807c9f8dc9c45f2e112d2c9e8a295265f2463c63eee1e13c1cfe28f1a3daa"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/COIN_spot_yahoo.csv",
+      "bytes": 8482,
+      "sha256": "695474e1d2089ef3e9a3b196f0d526e2db1cd8262bfc783fe3cf5d18b93226bf"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/EWYUSDT_funding_full.csv",
+      "bytes": 38973,
+      "sha256": "42a85208a1a9248ae6c3fbceefb641aeef81bece631f7c7f8c5d98ffe2ff77d7"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/EWYUSDT_mark1h_full.csv",
+      "bytes": 355103,
+      "sha256": "fb78abd493aba8c63a98c9bdfc3b69ad0bc0f5563fd215ce0d0e546d72534d73"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/EWYUSDT_trade1h_full.csv",
+      "bytes": 256923,
+      "sha256": "4f7e879521f6174519de67fef16112de13fcd49be44f7726b039ceb527259a77"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/EWY_spot_yahoo.csv",
+      "bytes": 8504,
+      "sha256": "6d483697c3947b76670ab0e8f91ed5fa6a6424ed8e67b09e5f7993f2423a6be5"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/GOOGLUSDT_funding_full.csv",
+      "bytes": 39877,
+      "sha256": "aa3df858d29fc1d3938cd1771095b49801476fa8d2b5bb84e1e1acbc103adc69"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/GOOGLUSDT_mark1h_full.csv",
+      "bytes": 333246,
+      "sha256": "0a169844ffc6d6fce337a4e15b10f847c5bcf5ba488e5a96f6605968c9869678"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/GOOGLUSDT_trade1h_full.csv",
+      "bytes": 246801,
+      "sha256": "b2568b4e9f6d8f754dae2732abafbd6572f04287a2fd08ceba891b21025f7242"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/GOOGL_spot_yahoo.csv",
+      "bytes": 8304,
+      "sha256": "86ae30ad4bca8eebc405ada7aee70666d10058f4a2b642044f17c75f76a9e56d"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/INTCUSDT_funding_full.csv",
+      "bytes": 45517,
+      "sha256": "04598a25bf2945a1027d85b2867f22ea5c5c25f69f0349a13a99aba1b13da9e6"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/INTCUSDT_mark1h_full.csv",
+      "bytes": 390206,
+      "sha256": "e4c5868faee81eec4dd849549b230b759d655a368c5e5ab132a9ce03c8895a3c"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/INTCUSDT_trade1h_full.csv",
+      "bytes": 281647,
+      "sha256": "f3ba514af8a586f4eae53d230e4a1b36a58eafe35837313f623460e80fd57bf4"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/INTC_spot_yahoo.csv",
+      "bytes": 8379,
+      "sha256": "07fea153218d9aef1f93c7dc960148fbe2fd5960119e7623fe970f4e2bc61aa9"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/MSTRUSDT_funding_full.csv",
+      "bytes": 45300,
+      "sha256": "24ef55da3630d3d937e168f1033911c73a181a5633c12a90d4b1d7b3ef6cb7c3"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/MSTRUSDT_mark1h_full.csv",
+      "bytes": 398202,
+      "sha256": "c623ec599400fb2dd8d9070906a3eb22a682975fa400469ac8ce41b25b9965da"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/MSTRUSDT_trade1h_full.csv",
+      "bytes": 286249,
+      "sha256": "fe6b2b09ade53cfc61498f3baa883a49379e59fc10bd8d7745b78f7728c3c261"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/MSTR_spot_yahoo.csv",
+      "bytes": 8466,
+      "sha256": "7f614ce1f599d335da0dc1feeb365a7f5c9350f68875addc8352d48b10a9514e"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/MUUSDT_funding_full.csv",
+      "bytes": 35738,
+      "sha256": "5b675425e98dc44c9ed92864b26778907996a205057a18ae67d926f2bcdb0247"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/MUUSDT_mark1h_full.csv",
+      "bytes": 321842,
+      "sha256": "2cbf04b4d4e30f5cd284e69a0fec447e561b25ed21c01e5f1ce814c2c8159f24"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/MUUSDT_trade1h_full.csv",
+      "bytes": 239714,
+      "sha256": "5923d22d4505fb0301be8c5d780c0b53dc19056690c911bd58ec508172da0982"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/MU_spot_yahoo.csv",
+      "bytes": 8216,
+      "sha256": "c2cd45237419623c5606525a0535c9253531723960a430682f67299f0a096c98"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/NVDAUSDT_funding_full.csv",
+      "bytes": 38952,
+      "sha256": "eec6ddc5e49d16c14958f0e1149c7299fd480e2536f698a855989ed84881acf6"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/NVDAUSDT_mark1h_full.csv",
+      "bytes": 334398,
+      "sha256": "addfb870333be5e8e8271fc3f6d03a406d87446d14a3777c935796a6946a3b43"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/NVDAUSDT_trade1h_full.csv",
+      "bytes": 247041,
+      "sha256": "496f892ae1d316da40907d58bd9b8b1d49fec277dad315fd70cd693f4feee60f"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/NVDA_spot_yahoo.csv",
+      "bytes": 8471,
+      "sha256": "e3949b5294387a59496d9357bea10ffa79781c3499e3a785e264fd7f96d13c97"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/QQQUSDT_funding_full.csv",
+      "bytes": 36248,
+      "sha256": "14052a354b81ceb632776617bac60e5d16f4112cc71293272748ff9e34c2c960"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/QQQUSDT_mark1h_full.csv",
+      "bytes": 317547,
+      "sha256": "7294349807010e0c057bb36761ca605fcff29910231bee091968ec3d4398be39"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/QQQUSDT_trade1h_full.csv",
+      "bytes": 235682,
+      "sha256": "ab44b17726b21775e8f344b4d67cb2e18bf1351deca5d528c7fb6795d6b2caeb"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/QQQ_spot_yahoo.csv",
+      "bytes": 8281,
+      "sha256": "eb206e3eca28e20ac51173aa6fcab418d8ce8b82f631406622763327812a29e0"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/SOXLUSDT_funding_full.csv",
+      "bytes": 30574,
+      "sha256": "dca01a07c2af0ec9b015f672cdbae4ff5ff5dc46d9681f5ddf87313bd4e98300"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/SOXLUSDT_mark1h_full.csv",
+      "bytes": 264943,
+      "sha256": "a1b510fbf3ac7dd21dc57679205b8e999f14c4ca59f0705a5a4cee1564094f74"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/SOXLUSDT_trade1h_full.csv",
+      "bytes": 193083,
+      "sha256": "06bc7805a784a787ada835e64fd369c352d546508a82358f097ceabd6e99383e"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/SOXL_spot_yahoo.csv",
+      "bytes": 8407,
+      "sha256": "316d76519b40eefd608d9f7c7a2c51761938ad6b28f40fae40fd7c744c620c5c"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/SPYUSDT_funding_full.csv",
+      "bytes": 35758,
+      "sha256": "caea28a26608638cbd881c215416dc0ea8814adde3fedaceee81351765317a96"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/SPYUSDT_mark1h_full.csv",
+      "bytes": 317992,
+      "sha256": "47d9b0b7a2f38afb519aa3af92c4ef77e2a68dcc2ff3fb958fba1bc612ae4ca5"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/SPYUSDT_trade1h_full.csv",
+      "bytes": 235796,
+      "sha256": "afc055025e030d970af7154897cc46a159d37fda64b75ccacce39caf0330b599"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/SPY_spot_yahoo.csv",
+      "bytes": 8331,
+      "sha256": "5dfcc34bae8c87391fc7de895250d4e245baa94a4e6df3afec02bea6741c0c35"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/TSLAUSDT_funding_full.csv",
+      "bytes": 46691,
+      "sha256": "b4e191574748274178a5fa6ab8983efc8ce1fccd87895b0dd3c7b6c8541ddeab"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/TSLAUSDT_mark1h_full.csv",
+      "bytes": 414016,
+      "sha256": "d43825d6453e224e3025f516d162956adc9032f1c979f0697f4a39cace8dba43"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/TSLAUSDT_trade1h_full.csv",
+      "bytes": 303799,
+      "sha256": "7ff50e261b62adeaf6313c5ad82007f3745714a596922faaaafedce2554ba97c"
+    },
+    {
+      "relpath": "data/raw/legacy_ps/binance_single_stock_carry/TSLA_spot_yahoo.csv",
+      "bytes": 8389,
+      "sha256": "dd136fe3dbf57fa7204b287005118a4276db0aa908eca516b17313e380313c56"
+    }
+  ]
+}

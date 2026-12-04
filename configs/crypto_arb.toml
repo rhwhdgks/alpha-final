@@ -1,0 +1,35 @@
+# ③ 시장중립 현선물 차익거래 공통 설정 (He et al. 2026 기준선 + 공통 원장 비교)
+
+[universe]
+crypto_symbols = ["BTCUSDT", "ETHUSDT"]
+paper_start = "2020-01-08"
+paper_end = "2024-03-11"
+post_start = "2024-03-12"
+full_end = "2026-10-31"
+
+[binance_crypto_funding]
+# 8h unit annualized (x 3 x 365 = 1095)
+kappa_ann = 1095.0
+gamma_ann = 0.5475     # 0.05% * 1095
+iota_ann = 0.1095      # 0.01% * 1095
+
+[fee_tiers]
+# One-way maker fees from He et al. Table 3: [spot, perp]
+zero = [0.0, 0.0]
+low = [0.000225, 0.000018]
+medium = [0.00045, 0.000072]
+high = [0.000675, 0.000144]
+
+[execution_and_margin]
+default_tier = "low"
+taker_spot = 0.001
+taker_perp = 0.0005
+liq_slip = 0.001
+crypto_mmr = 0.005
+crypto_mmr_stress = 0.010
+cooldown_hours = 24
+leverage_grid = [1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 7.0, 10.0, 15.0]
+rebalance_hours_grid = [8, 24, 168]   # + None (static)
+# P0 audit fixes: trade strictly on next available bar after signal bar close
+require_next_bar_fill = true
+use_excess_return_std_for_sharpe = true

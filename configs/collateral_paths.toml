@@ -1,0 +1,52 @@
+# 공통 기관 자본 · 국채토큰 담보 · 버퍼 설정 (비미국 $10M Reg S 기준)
+
+[institution]
+jurisdiction = "non_us_reg_s"
+initial_aum_usd = 10_000_000.0
+gas_usd_per_tx = 10.0
+
+[tokens.buidl]
+name = "BlackRock BUIDL (Securitize)"
+mgmt_fee_bps_range = [20.0, 50.0]
+mint_fee_bps = 0.0
+redeem_fee_bps = 0.0
+min_investment_usd = 5_000_000.0
+min_redemption_usd = 250_000.0
+empirical_2026_apy = 0.0348
+# Observed Circle 13e0 pool active 2024-03-13..2025-05-12 (426d), swept to $0 on 2025-05-12
+pool_obs_start = "2024-03-13"
+pool_obs_end = "2025-05-12"
+
+[tokens.usyc]
+name = "Hashnote / Circle USYC"
+perf_fee_share_of_yield = 0.10
+standard_redemption_fee_bps = 0.0
+standard_cutoff_et = "14:00"
+teller_mint_fee_bps = 4.0
+teller_redeem_fee_bps = 3.0
+teller_daily_free_usd = 1_000_000.0
+empirical_2026_apy = 0.0322
+pool_obs_start = "2026-08-14"
+pool_obs_end = "2026-11-20"
+
+[tokens.ustb]
+name = "Superstate USTB (US Benchmark / Shallow-Pool Control)"
+mgmt_fee_bps = 15.0
+mint_fee_bps = 0.0
+redeem_fee_bps = 0.0
+empirical_2026_apy = 0.0347
+pool_obs_start = "2024-12-09"
+pool_obs_end = "2026-11-22"
+
+[exchange_benchmarks]
+usdt_idle_apr = 0.0000
+bfusd_snapshot_apr = 0.0293       # 2026-11-29 snapshot (variable; can drop to 0%)
+rwusd_cvr = 0.999                 # Binance RWA benchmarked margin asset
+oes_haircut_base = 0.02           # Institutional contract assumption (sensitivity 0..10%)
+oes_custody_fee_ann = 0.0025      # Institutional contract assumption (sensitivity 0.1..1.0%)
+
+[buffer_rules]
+gradual_target_cash_pct = 0.10
+gradual_deadband_aum = 0.02
+scheduled_event_prefund_bdays = 2
+margin_safety_mult_c = 1.0

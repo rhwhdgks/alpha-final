@@ -1,0 +1,38 @@
+# ① 횡단면 쏠림 · ② 주문흐름 · ④ 동적 레버리지 오버레이 사전 고정 설정
+# (데이터 탐색 후 변경 금지 — 변경 시 새 버전으로 기록)
+
+[regime_boundaries]
+# Verified Binance TradFi Perpetual contract regime dates
+ewma_offhours_index_switch_utc = "2026-05-16T00:00:00Z"
+usdt_usd_conversion_change_utc = "2026-07-16T08:00:00Z"
+# Verified CME Single-Stock Futures launch (NVDA, MU, GOOGL, INTC, etc.)
+cme_ssf_launch_date = "2026-07-27"
+
+[tradfi_perp_specs]
+# Stock-linked TradFi perps have 0% base interest rate component (NOT crypto 0.01%/8h)
+base_interest_rate_8h = 0.0
+liquidation_fee_rate = 0.015
+
+[crowding_ls]
+# ① C_i = 0.5 * (z_cs(premium_i) + z_cs(dlog_oi_qty_i))
+premium_window = "regular_us_hours_only"
+oi_metric = "sum_open_interest"   # contract quantity, NOT USD value
+min_cross_section_n = 15
+quantile_top_short = 0.20
+quantile_bot_long = 0.20
+enforce_dollar_neutral = true
+enforce_beta_neutral = true
+max_single_weight = 0.15
+
+[orderflow]
+# ② I_i = (2 * sum(taker_buy_quote) - sum(quote_vol)) / sum(quote_vol)
+# Evaluated strictly as marginal increment conditional on ①
+evaluate_incremental_only = true
+
+[crowding_overlay]
+# ④ Risk overlay: halve target exposure if |C_i| exceeds own trailing 90th percentile
+history_quantile_trigger = 0.90
+min_history_days = 30
+exposure_scale_on_trigger = 0.50
+# Mandatory identification benchmarks: must beat BOTH on paired block bootstrap
+benchmarks = ["fixed_equal_avg_exposure", "vol_only_scaling"]

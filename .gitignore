@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+.venv/
+venv/
+
+# Secrets & IDE
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store
+
+# Raw/Processed Data & Run Outputs (tracked via data/manifests/ only)
+data/raw/
+data/processed/
+results/runs/
+
+# Archives & Large Binaries
+*.zip
+*.pkl
+*.parquet
+*.pdf
+*.docx
+*.jpg
+*.png

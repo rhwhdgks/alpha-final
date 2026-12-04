@@ -1,0 +1,39 @@
+{
+  "benchmarks": [
+    {
+      "name": "table_ps7b_causal_fedwire_decomposition.csv",
+      "bytes": 3570,
+      "sha256": "09d672ca26b4fddc672a247731127560f5115086938b0e81ae3eb528792a7239"
+    },
+    {
+      "name": "table_ps8_sgov_breakeven.csv",
+      "bytes": 985,
+      "sha256": "3c111319899d5dd69ecd5b9f347f71b73b2ad4f4cd4dd1a12985f884a3ca3e1e"
+    },
+    {
+      "name": "table_ps9_token_pool_capacity.csv",
+      "bytes": 521,
+      "sha256": "185ef7d322fe9eacca2eb69a82b2686be9fd28984e3b565a5d01887b5829d304"
+    },
+    {
+      "name": "table_ps9_three_rail_backtest.csv",
+      "bytes": 1303,
+      "sha256": "8a2a41bb5bb7db4f19b3b780a1ea1ff0a2671f4fbda71236986ecd45b1b31355"
+    },
+    {
+      "name": "table_ps9_2026_actual_audit.csv",
+      "bytes": 973,
+      "sha256": "24fd5e8964bc3b768d1b3eb4e68fd2f61217a4e71b176a3c7dc0639385b4fe9a"
+    },
+    {
+      "name": "table_ps9b_usyc_waiver_and_pool_first.csv",
+      "bytes": 4063,
+      "sha256": "30a3a9048dbbe472f55c5109a42f096b1897cbf5b6868e082b3e3685e394db21"
+    },
+    {
+      "name": "table_ps6_deadband_sensitivity.csv",
+      "bytes": 2965,
+      "sha256": "30fb325c01d2b40c776f6b27c7b40f408f4c14e22a6a338b3860b1f863dfc3c6"
+    }
+  ]
+}
