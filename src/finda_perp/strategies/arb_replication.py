@@ -88,12 +88,14 @@ def replicate_he_et_al(
     mdd_pct = float(((wealth / wealth.cummax()) - 1.0).min() * 100.0)
 
     sr_full = excess_sharpe(ret.to_numpy(), rf_h.to_numpy(), periods_per_year=HOURS_PER_YEAR)
-    active_mask = pos != 0.0
-    active_frac = float(active_mask.mean())
+    # Include exit-fee bars (`trades > 0`) so normal closing fees are never dropped from active-hour Sharpe
+    active_mask = (pos != 0.0) | (trades > 0.0)
+    active_frac = float((pos != 0.0).mean())
+    active_eval_frac = float(active_mask.mean())
     if active_mask.sum() > 2:
         ex_act = (ret - rf_h)[active_mask].to_numpy()
         sd_act = float(ex_act.std(ddof=1))
-        sr_active = float((ex_act.mean() / sd_act) * math.sqrt(HOURS_PER_YEAR * active_frac)) if sd_act > 1e-15 else float("nan")
+        sr_active = float((ex_act.mean() / sd_act) * math.sqrt(HOURS_PER_YEAR * active_eval_frac)) if sd_act > 1e-15 else float("nan")
     else:
         sr_active = float("nan")
 
