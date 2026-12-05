@@ -10,7 +10,7 @@ def required_margin_ratio(adverse_move: float, mmr: float, direction: int) -> fl
       - Short (direction = -1): price rises by `a` -> required ratio = a + mmr * (1 + a)
       - Long  (direction = +1): price drops by `a` -> required ratio = a + mmr * (1 - a)
 
-    Note: replaces the symmetric approximation `a + mmr` audited by gpt-6.2-sol.
+    Note: replaces the symmetric approximation `a + mmr` with exact isolated-margin algebra.
     """
     if direction not in (-1, 1):
         raise ValueError("direction must be +1 (long) or -1 (short)")

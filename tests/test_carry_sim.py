@@ -133,7 +133,7 @@ def test_2x2_collateral_decomposition_monotonicity():
 
 
 def test_non_funding_open_gap_triggers_liquidation_before_normal_exit():
-    """Sol P0 fix: open-gap above barrier on a NON-funding bar MUST liquidate before pending normal exit."""
+    """Open-gap above barrier on a NON-funding bar MUST liquidate before pending normal exit."""
     # Bar 0: F=101, S=100 -> enter at Bar 1 open (L=5, F_liq ~ 120.597)
     # Bar 1: closes at F=99.8 -> signals normal EXIT at Bar 2 open
     # Bar 2 (no funding): M_open gaps to 125.0 (> 120.597!) -> MUST liquidate BEFORE exit!
@@ -155,7 +155,7 @@ def test_non_funding_open_gap_triggers_liquidation_before_normal_exit():
 
 
 def test_fixed_path_2x2_exact_zero_interaction():
-    """Astra/Sol P0 fix: fixed-order-path 2x2 attribution has exact additivity (Idle + Margin == Total, interaction == 0)."""
+    """Fixed-order-path 2x2 attribution has exact additivity (Idle + Margin == Total, interaction == 0)."""
     n = 500
     S = np.full(n, 100.0)
     F = np.full(n, 99.8)

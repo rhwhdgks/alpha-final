@@ -1,6 +1,6 @@
 """③ P0-Fixed Two-Account Perpetual-Spot Carry Simulator & 2×2 Collateral Decomposition.
 
-Fixes all P0/P1 audit issues identified by gpt-6.2-sol & gpt-6.2-astra:
+Implements strict causal execution, mark-only liquidation, and exact collateral accounting:
   1. Strict causal execution: signal from bar t-1 close executes at bar t open (`fill_ts > decision_ts`).
   2. Mark-only liquidation: checked strictly against `M_high`, never `max(M_high, F_close)`; missing
      mark bars are counted rather than filled with trade close.
@@ -338,7 +338,7 @@ def simulate_carry_p0_fixed(
             spot_qty = 0.0
             pending_spot_unwind = False
 
-        # 2A. Open-gap mark liquidation check on ALL active bars BEFORE funding/orders (Sol P0 fix)
+        # 2A. Open-gap mark liquidation check on ALL active bars BEFORE funding/orders
         if active and np.isfinite(m_o) and m_o > 0.0:
             eff_eq_pre = margin_principal * (1.0 - h) + perp_cash + perp_qty * (f_entry - m_o)
             if eff_eq_pre <= mmr * perp_qty * m_o:
@@ -608,7 +608,7 @@ def compute_fixed_path_2x2_attribution(
 
     Runs the zero-yield matched-haircut baseline (`h`) once to lock the exact hourly `(idle_bal_t, margin_bal_t)`
     path, then applies `r_tt_h = max(0, dtb3 - fee_drag_ann) / 8760` additively with ZERO feedback into future
-    order quantities (solves the reinvestment-interaction critique from gpt-6.2-astra & gpt-6.2-sol).
+    order quantities (eliminating reinvestment-interaction feedback between channels).
     """
     base_h0 = CollateralSpec("USDT_0_0", "zero", "zero", haircut=0.0, fee_drag_ann=0.0)
     base_h = CollateralSpec("ZeroYield_MatchedH", "zero", "zero", haircut=haircut, fee_drag_ann=0.0)

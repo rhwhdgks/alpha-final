@@ -6,7 +6,7 @@
 - 거시 금리(`DTB3`, `SOFR`, `EFFR`)는 양방향 `bfill`을 금지하고 공표시각 기준 `as-of join`(`ffill` only)을 적용한다.
 
 ## 2. 확인된 바이낸스 주식 무기한(TradFi Perp) 레짐 경계
-1. **`2026-05-16 00:00 UTC`**: 일일 정비·주말·휴일 지수가 **Fixed Mode(고정)**에서 **호가 기반 Orderbook EWMA**로 변경됨 (`FINDA_my_design_v2` 1분봉 실측 확인 + Binance 공식 공지).
+1. **`2026-05-16 00:00 UTC`**: 일일 정비·주말·휴일 지수가 **Fixed Mode(고정)**에서 **호가 기반 Orderbook EWMA**로 변경됨 (1분봉 실측 확인 + Binance 공식 공지).
 2. **`2026-07-16 08:00 UTC`**: TradFi 계약 USDT/USD 환산 방식 변경.
 3. **`2026-07-27`**: CME 단일주 선물(Single-Stock Futures: `NVDA`, `MU`, `GOOGL`, `INTC` 등 포함) 출시. 따라서 `NVDA·MU·GOOGL·INTC`를 `No_CME`로 라벨링하지 않고, **ETF(`SOXL`, `EWY`) vs 단일주(CME 상장 전/후)**로 분리 표기한다.
 4. **펀딩 파라미터**: 주식 연동 TradFi 무기한은 기본 이자 성분 **`0%`** (크립토의 `0.01%/8h`와 다름). 실현 정산은 반드시 `fundingRate` 실측을 사용하고, 조정 조건은 `fundingInfo`로 관리한다.

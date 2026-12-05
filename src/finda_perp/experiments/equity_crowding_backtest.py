@@ -1,6 +1,6 @@
 """① Crowding L/S, ② Conditional Orderflow Increment, and ④ Crowding Risk Overlay Backtest (2026 Binance TradFi).
 
-Implements ALL P0/P1 audit fixes from `gpt-6.2-sol` and `gpt-6.2-astra`:
+Implements strict causal execution, neutral weight projection, and paired bootstrap controls:
   1. Strict `decision_ts < fill_ts` (+1h bar open execution at 17:00 ET / 14:00 ET early close).
   2. Zero forward look-ahead in eligibility: orders depend strictly on `liq_ok & score_c.notna() & entry_open.notna()`
      (never `fwd_tot_ret.notna()`); missing exits are tracked explicitly without retroactive re-ranking.
@@ -527,7 +527,7 @@ def run_backtest() -> None:
     t_fm_of, p_fm_of = newey_west_tstat(np.array(fm_of), 5)
     t_ric, p_ric = newey_west_tstat(np.array(res_ics), 5)
 
-    # Compare ① and ①+② on the EXACT SAME eligible universe `elig_12` (Sol P1 fix)
+    # Compare ① and ①+② on the EXACT SAME eligible universe `elig_12`
     w_c1_al = build_crowding_weights(score_c, betas_df, elig_12)
     score_12 = (z_prem + z_oi + z_of) / 3.0
     w_12_al = build_crowding_weights(score_12, betas_df, elig_12)
@@ -572,7 +572,7 @@ def run_backtest() -> None:
     trig_mask = (scale_ov < 0.99) & eligible_base & hist_ok
     untrig_mask = (scale_ov >= 0.99) & eligible_base & hist_ok
 
-    # 4A: Check ALL THREE MAE definitions (Sol P0 fix: strategy-aligned vs crowd-crash vs symmetric max)
+    # 4A: Check ALL THREE MAE definitions (strategy-aligned vs crowd-crash vs symmetric max)
     mae_strategy_aligned = pd.DataFrame(
         np.where(score_c > 0.0, fwd_mae_short, fwd_mae_long), index=score_c.index, columns=score_c.columns
     )

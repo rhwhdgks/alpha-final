@@ -1,36 +1,40 @@
 # `finda-perp-collateral`
 
-**Tokenized Treasury Collateral, Liquidity Buffers, and Crowding-Aware Dynamic Leverage for 24/7 Perpetual Futures**
+**Tokenized Treasury Collateral, Liquidity Buffers, and Dynamic Leverage for 24/7 Perpetual Futures**
 
-> 통합 연구 방향 (`2026-12-04` 확정): **시장중립 현선물 차익거래(`carry`, ③)** + **횡단면 레버리지 쏠림·주문흐름(`crowding_ls` ① · `orderflow` ②)** → **공통 국채토큰 증거금 · 청산 버퍼 · 동적 레버리지(`collateral/` · `crowding_overlay` ④)**
+24/7 무기한선물(크립토 · 미국주식)에서 동일한 전략·초기자본·청산위험 예산 하에 **국채토큰 담보(`BUIDL · USYC`)**, **유동성 버퍼(공식 Fedwire · `Pool-First Fill`)**, **동적 레버리지**가 자본 기회비용(`대기자금 vs 증거금`), 결제·환매 지연 마찰, 강제청산 꼬리위험을 어떻게 바꾸는지 검증하는 정량 연구 저장소입니다.
 
 ---
 
 ## 1. 연구 아키텍처
 
 ```text
-[알파 · 포지션 엔진]                              [공통 자본 · 리스크 레이어]
+[전략 · 포지션 엔진]                                [공통 자본 · 리스크 레이어]
   ├── carry (③ 시장중립 현선물 차익거래)       ┐
-  │     · 기준 실험: BTC·ETH (He et al. 2026)  │   ┌─ 국채토큰 증거금·대기자금 (BUIDL · USYC · USTB / BFUSD · RWUSD)
-  │     · 2026 확장: 바이낸스 주식 무기한       ├──▶├─ 청산 버퍼 (공식 Fedwire · 풀 우선 체결 · T-2 · MAE/kσ)
-  └── crowding_ls (①) + orderflow (②)         ┘   └─ 동적 레버리지 ◀── crowding_overlay (④ 쏠림 리스크 조절)
-        · 횡단면 프리미엄/OI 쏠림 롱숏 (베타중립)
+  │     · 기준 실증: BTC·ETH + 5대 코인        │   ┌─ 국채토큰 대기자금·증거금 (BUIDL · USYC / BFUSD · RWUSD · OES)
+  │     · 확장 대상: 미국주식·ETF 무기한       ├──▶├─ 유동성·청산 버퍼 (공식 Fedwire · Pool-First Fill · USYC 면제)
+  └── 2026 바이낸스 주식 무기한 (①②④ 검정)    ┘   └─ 동적 레버리지 제어 ◀── VolOnly 변동성 스케일링 (④ 대비 우위 채택)
+        · 50종 전수 커버리지 (생존편향 제거)
 ```
 
 ### 핵심 연구 질문
-1. **동일한 거래·초기자본·청산위험 예산** 하에서, 국채토큰의 기여는 **증거금 이자**와 **대기자금(유휴현금) 이자**로 어떻게 분해되는가?
-2. **결제·환매 마찰**(공식 Fedwire 운영시간, 온체인 즉시환매 풀 한도, `BUIDL 13e0` 풀 종료, `USYC` 일 `$1M` 면제)이 실제 현금 부족과 강제청산에 어떤 영향을 주는가?
-3. **횡단면 쏠림 신호(`①`)**는 주식·크립토 무기한에서 (a) 독립적인 베타중립 알파를 만드는가, 그리고 (b) **`④` 리스크 오버레이**로서 동일 평균 노출 축소·단순 변동성 스케일링 대비 꼬리위험(`MAE`·담보부족·청산)을 유의하게 줄이는가?
+1. **자본 기회비용 분해**: 국채토큰의 수익·샤프 개선은 **대기자금(유휴현금) 이자**와 **증거금 이자**로 어떻게 분해되며, 저배율 구간의 샤프 곡선을 어떻게 바꾸는가?
+2. **24/7 거래 vs 평일 은행 결제 마찰**: 온체인 즉시 환매 풀 고갈 시 공식 Fedwire 휴장(주말·공휴일)이 자금 투입 부족률과 고배율 강제청산에 어떤 비대칭 타격을 주는가?
+3. **2026 주식 무기한 확장 및 꼬리위험 제어**: 횡단면 쏠림(`①`)·테이커 주문흐름(`②`)·쏠림 오버레이(`④`)가 엄격한 인과성·비용·대조군 조건을 통과하는가, 아니면 단순 변동성 스케일링(`VolOnly`)이 우월한가?
 
 ---
 
-## 2. 팀 역할 및 소유 경계
+## 2. 주요 실증 결과 요약
 
-| 담당 | 소유 모듈 | 핵심 산출물 |
-|---|---|---|
-| **공통 자본 · 리스크 · ④** | `src/finda_perp/collateral/`, `evaluation.py`, `strategies/crowding.py` (④), `experiments/collateral_v5.py` | 단일 현금·담보 원장, 공식 Fedwire 달력, `Pool-First Fill`, `2×2` (대기이자×증거금이자) 분해, ④ 오버레이 짝지은 검정 |
-| **③ 시장중립 차익거래 (곽수진)** | `src/finda_perp/strategies/arb_replication.py`, `configs/crypto_arb.toml` | `He et al. (2026)` BTC·ETH 재현 기준선 + `backtest.py` P0 수정(체결 시차·마크 OHLC·펀딩 순서·초과샤프) 후 공통 원장 연결 |
-| **①② 횡단면 쏠림 · 주문흐름** | `src/finda_perp/strategies/crowding.py`, `configs/equity_factors.toml` | Binance Vision `metrics` OI 커버리지 감사, 정규장 프리미엄/OI 횡단면 `IC`·순손익, ② 테이커 흐름 증분 검정 |
+세부 표와 통계 검정 결과는 [docs/empirical_results_v1.md](docs/empirical_results_v1.md)에 정리되어 있습니다.
+
+| 검증 영역 | 핵심 결과 |
+|---|---|
+| **유동성 버퍼 & 결제 마찰** (`collateral_v5.py`) | 전 풀 고갈 스트레스 모형에서 `BTC 추세` 10% 현금 버퍼 적용 시 자금 부족률 **`46.7% → 13.3%`** (`21/45 → 6/45`, McNemar `p = 6.1e-5`), `FOMC` `T-2` 예약 환매 적용 시 **`16.3% → 0.0%`** (`14/86 → 0/86`, `p = 1.2e-4`). |
+| **크립토 캐리 레버리지 평탄화** (`carry_p0_2x2.py`) | `BTC` (`2020.01~2026.10`, `low` 수수료, 24h 리밸런싱): `4x→2x` 배율 축소 시 `USDT` 초과 샤프는 **`2.63 → 2.34` (`-0.29`)** 하락하나, 국채토큰(`TT Full`)은 **`3.78 → 3.77` (`-0.01`)**으로 무청산 구간(`1~4x`) 샤프 평탄화. |
+| **고정 주문경로 `2×2` 분해** (`carry_p0_2x2.py`, 5대 코인) | 추가 국채 이자의 **88~98%가 대기자금(Idle)**에서 발생(`BTC 4x`: 대기자금 **`94.9%`** vs 증거금 `5.1%`, 5대 코인 `BTC·ETH·XRP·DOGE·SOL` 전 종목 `94.4~94.9%` 수렴). 단, 보유비중 `50%+` 고가동 구간에서는 `OES BUIDL`이 `Idle-Only`(`+20.7bp/yr`, `p < 0.001`) 및 `Aave`(`+24.1bp/yr`)를 역전. |
+| **Fedwire 주말 보충 지연 청산** (`carry_robustness_and_empirical.py`) | 주말 보충 차단 시 `BTC ≤ 4x`는 7년간 청산 **`0건`** 유지(`ETH`는 `3x`에서 `1건`, `≤ 2x`에서 `0건`). 반면 고배율은 청산 유의 급증(`BTC 10x: 13→21건`, 부트스트랩 `p = 0.003`; `ETH 5·7·10x` 전부 `p < 0.05`). |
+| **2026 주식 무기한 ①②④ 검정** (`equity_crowding_backtest.py`) | `2026-05-31` 이전 상장 50종 전수(`166`거래일, `+1h` 엄격 체결): ① 쏠림 L/S(5bp 연 `-24.01%`), ② 주문흐름 증분(`p = 0.627`), ④ 쏠림 오버레이 모두 채택 근거 부족. 꼬리위험 제어는 **`VolOnly` 변동성 스케일링**이 동시 마크낙폭 `-0.33%p`, `ES95 -1.54%p`(`p = 1.00`)로 압도적 우위. |
 
 ---
 
@@ -43,27 +47,36 @@ finda-perp-collateral/
 ├── requirements.txt
 ├── .gitignore
 ├── configs/
-│   ├── crypto_arb.toml          # ③ BTC/ETH 재현·레버리지·리밸런싱 공통 파라미터
-│   ├── equity_factors.toml      # ①②④ 주식 무기한 유니버스·레짐 경계·사전 고정 임계값
+│   ├── crypto_arb.toml          # ③ BTC·ETH 현선물 캐리 기준선 및 P0 실행 파라미터
+│   ├── equity_factors.toml      # ①②④ 주식 무기한 레짐 경계 및 사전 고정 임계값
 │   └── collateral_paths.toml    # 비미국 $10M 기관 담보 경로 (USDT/BFUSD/RWUSD/BUIDL/USYC/OES)
 ├── docs/
-│   ├── research_design.md       # 통합 연구 설계안 · KEEP/DROP 판정 · 1개월 실행 계획
-│   ├── evaluation_audit.md      # Astra·Sol 교차 감사 보고서 (코드 P0 결함·사실 정정 포함)
-│   ├── data_contracts.md        # Binance 무료 수집 경로 · available_at <= decision_ts 계약
-│   ├── collateral.md            # 국채토큰 담보·버퍼·Fedwire·풀 우선 체결 명세
-│   └── references/              # 팀원 원본 설계·보고서 마크다운 스냅샷
+│   ├── research_design.md       # 통합 연구 설계안 · 모듈 명세 · 후속 검증 계획
+│   ├── empirical_results_v1.md  # 실증 결과 요약 (Carry 2×2 · Fedwire · 실측 RWA · 주식 무기한)
+│   ├── data_contracts.md        # Zero Look-Ahead 계약 · Binance 공개 수집 경로 · 레짐 경계
+│   └── collateral.md            # 국채토큰 담보 경로 · 온체인 풀 감사 · 정확 마진 상한식
 ├── src/finda_perp/
-│   ├── collateral/              # calendar.py, ledger.py, buffer.py
-│   ├── strategies/              # arb_replication.py, crowding.py
+│   ├── collateral/              # calendar.py (공식 Fedwire), ledger.py, buffer.py
+│   ├── data_sources/            # binance_crypto.py, binance_tradfi.py
+│   ├── strategies/              # arb_replication.py, carry_sim.py, crowding.py
 │   ├── evaluation.py            # Newey-West HAC, Excess Sharpe, Block Bootstrap, McNemar/Fisher
-│   └── experiments/             # collateral_v5.py, rail_comparison.py, sgov_breakeven.py
+│   └── experiments/
+│       ├── collateral_v5.py                     # Fedwire · USYC 면제 · 풀 우선 체결 · SGOV 기준선
+│       ├── carry_p0_2x2.py                      # P0 수정 캐리 레버리지 곡선 & 고정경로 2×2 분해
+│       ├── carry_robustness_and_empirical.py    # Fedwire 청산 검정 · 2026 실측 RWA APY · 5종목 강건성
+│       ├── equity_crowding_backtest.py          # 2026 바이낸스 주식 무기한 ①②④ 백테스트 및 부트스트랩
+│       └── audit_binance_coverage.py            # Binance TradFi 활성 종목 및 Vision 5분 OI 커버리지 감사
 ├── data/
-│   ├── manifests/               # 원자료 해시·관측창·출처 manifest (Git 추적)
+│   ├── manifests/               # 원자료 SHA-256 해시 및 Binance 커버리지 감사 manifest (Git 추적)
 │   └── raw/                     # 로컬 원자료 캐시 (.gitignore 제외)
 ├── results/
-│   ├── benchmarks/              # 기준선 비교 manifest
-│   └── runs/                    # 실행 산출물 (.gitignore 제외)
-└── tests/                       # 원장 불변조건·달력·마진 공식·평가 지표 자동 테스트
+│   ├── benchmarks/              # 기준선 산출물 SHA-256 manifest
+│   └── runs/                    # 실행 결과 출력 (.gitignore 제외)
+└── tests/
+    ├── fixtures/sample_event_driven.csv
+    ├── test_carry_sim.py
+    ├── test_collateral_and_calendar.py
+    └── test_evaluation_and_crowding.py
 ```
 
 ---
@@ -75,15 +88,25 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 
-# 1. 불변조건 및 단위 테스트 실행
+# 1. 단위 테스트 (원장 불변조건 · Fedwire 달력 · 격리마진 공식 · 캐리 시뮬레이터 · 평가 지표)
 pytest -v
 
-# 2. v5 공식 Fedwire + USYC 면제 + 풀 우선 체결 기준선 재현 (로컬 data/raw 필요)
+# 2. 크립토 캐리 P0 레버리지 곡선 및 고정경로 2×2 분해 (공개 Binance API/Vision + FRED 자동 캐시)
+python -m finda_perp.experiments.carry_p0_2x2
+
+# 3. Fedwire 청산 유의성 검정 · 2026 실측 RWA APY · 5종목 강건성
+python -m finda_perp.experiments.carry_robustness_and_empirical
+
+# 4. 2026 바이낸스 주식 무기한 ①②④ 백테스트 및 VolOnly 대조 검정
+python -m finda_perp.experiments.equity_crowding_backtest
+
+# 5. 유동성 버퍼 · 공식 Fedwire · 풀 우선 체결 기준선 (로컬 data/raw/rwa 및 legacy_ps 캐시 필요)
 python -m finda_perp.experiments.collateral_v5
 ```
 
 ---
 
-## 5. 기존 자료 보존 안내
+## 5. 재현성 및 인과성 원칙
 
-본 레포에는 통합 연구 방향(`발전방향.jpg`)에 직접 필요한 핵심 엔진·원자료 명세·감사 문서만 선별 이관했습니다. 기존 탐색 실험(노션 본문 A1/A2/B 이벤트 전략, `FINDA_my_design_v2` 장외 추종 알파, `PS-12` SPY/QQQ 매크로, 국내 STO/Hawkes/Cox 원본, 티스토리 초안, 구버전 ZIP)은 기존 작업 디렉터리에 원형 그대로 보관합니다.
+- 모든 피처·신호·금리는 `available_at <= decision_ts < fill_ts`를 엄격히 준수하며, 거시 금리(`DTB3`)에 역방향 보간(`bfill`)을 금지합니다.
+- `data/raw/` 및 `results/runs/`는 Git에서 제외하고, [data/manifests/data_manifest.json](data/manifests/data_manifest.json)과 [data/manifests/binance_coverage.json](data/manifests/binance_coverage.json)으로 출처와 무결성 해시를 관리합니다.

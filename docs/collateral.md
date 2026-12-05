@@ -20,7 +20,7 @@
    - 점진 리밸런싱: 목표 현금 `10% ±2%p` 무거래 밴드 (Miller-Orr / Constantinides 구조).
    - 일정 확정 이벤트: 전일 이전 확정 일정에 한해 `T-2` 영업일 예약 환매.
    - 체결 규칙: **풀 우선 체결(`Pool-First Fill`)** 후 초과분만 결제 대기.
-2. **파생 포지션 레버리지 상한 (정확식, Sol 감사 반영)**:
+2. **파생 포지션 레버리지 상한 (정확식)**:
    - 진입 명목 기준 목표 역행폭 $a = c \cdot \mathrm{MAE}_{q99}$ (또는 $k\hat{\sigma}_d$), 유지증거금률 $m$일 때:
      - **숏(Short)**: 요구 유효마진 비율 $= a + m(1 + a) \implies L_{\text{short}} \le \frac{1}{a + m(1 + a)}$
      - **롱(Long)**: 요구 유효마진 비율 $= a + m(1 - a) \implies L_{\text{long}} \le \frac{1}{a + m(1 - a)}$

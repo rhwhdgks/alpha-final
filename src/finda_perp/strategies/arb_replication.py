@@ -1,7 +1,6 @@
 """③ Market-Neutral Perpetual-Spot Carry: He, Manela, Ross & von Wachter (2026) Stage 1 Replication.
 
-Cleanly adapted from 곽수진's verified replication (`BTC Low SR 4.29 vs 4.30`, `ETH 5.57 vs 5.83`)
-with audit fixes from gpt-6.2-sol:
+Verified replication (`BTC Low SR 4.29 vs 4.30`, `ETH 5.57 vs 5.83`) with strict causal execution:
   - Uses excess-return std (`ex.std(ddof=1)`) for Sharpe ratio
   - Reports both paper-convention active-hour scaling and full-capital hourly Sharpe
   - Explicitly separates signal determination at `t` from execution at `t+1` (`shift(1)`)

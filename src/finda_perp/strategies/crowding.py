@@ -1,6 +1,6 @@
 """① Cross-Sectional Leverage Crowding, ② Orderflow Imbalance, and ④ Dynamic Leverage Overlay.
 
-Follows strict causal data contracts (`available_at <= decision_ts`) audited by gpt-6.2-astra & gpt-6.2-sol:
+Follows strict causal data contracts (`available_at <= decision_ts`):
   - Uses contract-quantity OI (`sum_open_interest`), NOT USD notional OI
   - Pre-registered crowding score: C_i = 0.5 * (z_cs(premium_i) + z_cs(dlog_oi_qty_i))
   - Enforces dollar neutrality (sum w = 0), gross normalization (sum |w| = 1), optional beta neutrality

@@ -49,7 +49,7 @@ def load_aave_hourly_series(times: pd.Series) -> np.ndarray:
     """Strictly causal (1-day lagged, ffill-only) realized Aave V3 Core USDC yield from on-chain `liq_index`.
 
     Uses exact realized daily liquidity-index growth `(liq_index_t / liq_index_{t-1} - 1) * 365`
-    rather than instantaneous snapshot `supply_apr` (fixing the 41% snapshot spike caveat from Sol & Astra).
+    rather than instantaneous snapshot `supply_apr` (avoiding transient snapshot-rate spikes).
     """
     if not AAVE_CSV.exists():
         return np.full(len(times), np.nan)

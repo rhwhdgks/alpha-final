@@ -26,6 +26,7 @@ results/runs/
 *.pkl
 *.parquet
 *.pdf
+*.pptx
 *.docx
 *.jpg
 *.png

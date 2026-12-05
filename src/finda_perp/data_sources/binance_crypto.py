@@ -1,6 +1,6 @@
 """Binance Vision + REST + FRED data downloader for ③ BTC/ETH Carry experiments.
 
-Strict causal data contracts (Sol & Astra audit fixes):
+Strict causal data contracts:
   - Spot klines handle Binance's 2025-01-01 microsecond timestamp switch.
   - Mark price OHLC (`mark_open`, `mark_high`, `mark_low`, `mark_close`) are preserved
     independently from trade klines; missing mark bars are flagged (`mark_missing=True`)
