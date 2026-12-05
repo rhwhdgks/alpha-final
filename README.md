@@ -52,10 +52,11 @@ finda-perp-collateral/
 │   ├── equity_factors.toml      # ①②④ 주식 무기한 레짐 경계 및 사전 고정 임계값
 │   └── collateral_paths.toml    # 비미국 $10M 기관 담보 경로 (USDT/BFUSD/RWUSD/BUIDL/USYC/OES)
 ├── docs/
-│   ├── research_design.md       # 통합 연구 설계안 · 모듈 명세 · 후속 검증 계획
-│   ├── empirical_results_v1.md  # 실증 결과 요약 (Carry 2×2 · Fedwire · 실측 RWA · 주식 무기한)
-│   ├── data_contracts.md        # Zero Look-Ahead 계약 · Binance 공개 수집 경로 · 레짐 경계
-│   └── collateral.md            # 국채토큰 담보 경로 · 온체인 풀 감사 · 정확 마진 상한식
+│   ├── research_design.md         # 통합 연구 설계안 · 모듈 명세 · 후속 검증 계획
+│   ├── empirical_results_v1.md    # 실증 결과 요약 (Carry 2×2 · Fedwire · 실측 RWA · VolCap4 · 주식 무기한)
+│   ├── verification_audit_log.md  # 코드·회계·통계 P0/P1 감사 및 수정·주장 제한 기록
+│   ├── data_contracts.md          # Zero Look-Ahead 계약 · Binance 공개 수집 경로 · 레짐 경계
+│   └── collateral.md              # 국채토큰 담보 경로 · 온체인 풀 감사 · 정확 마진 상한식
 ├── src/finda_perp/
 │   ├── collateral/              # calendar.py (공식 Fedwire), ledger.py, buffer.py
 │   ├── data_sources/            # binance_crypto.py, binance_tradfi.py
