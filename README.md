@@ -36,6 +36,7 @@
 | **Fedwire 주말 보충 지연 청산** (`carry_robustness_and_empirical.py`) | 주말 보충 차단 시 `BTC ≤ 4x`는 7년간 청산 **`0건`** 유지(`ETH`는 `3x`에서 `1건`, `≤ 2x`에서 `0건`). 반면 고배율은 청산 유의 급증(`BTC 10x: 13→21건`, 부트스트랩 `p = 0.003`; `ETH 5·7·10x` 전부 `p < 0.05`). |
 | **동적 레버리지 · 거래소 버퍼 · 매각 민감도** (`carry_vol_only.py`, `carry_dynamic_buffer_and_unwind.py`) | 5종목 공통 `2,222`일(`h=0%`): `VolCap4_k6_LongPre`는 `Fixed_4x` 대비 청산을 `Ideal 42→10건`, `Fedwire RebalOnly 55→12건`, `Both 49→12건`으로 감축. 동일 두-계정 대조(`Fedwire_Both · VolCap4_k5`)에서 `Static_2pct` 버퍼가 `0%` 대비 `SR 3.49 → 4.75`(`p = 0.003`), `ES95 0.097% → 0.046%`(`p = 0.001`) 개선. 현물 동시 매각 민감도(`barrier_synced`)에서 1시간 지연 매각이 `XRP` MDD(`-28.45% → -1.48%`)의 주원인임을 확인. |
 | **2026 주식 무기한 ①②④ 검정** (`equity_crowding_backtest.py`) | `2026-05-31` 이전 상장 50종 전수(`166`거래일, `+1h` 엄격 체결): ① 쏠림 L/S(5bp 연 `-24.01%`), ② 주문흐름 증분(`p = 0.627`), ④ 쏠림 오버레이 모두 채택 근거 부족. 꼬리위험 제어는 **`VolOnly` 변동성 스케일링**이 동시 마크낙폭 `-0.33%p`, `ES95 -1.54%p`(`p = 1.00`)로 압도적 우위. |
+| **Window 3 미국주식·ETF 캐리 & 동적 공유 풀** (`equity_carry_sim.py`, `equity_carry_and_shared_pool.py`) | 11종 미국주식·ETF(`2026-05-18~10-30`, SEC `T+1` 정산·마감 봉 선행 `M_high` 청산 검사): 고정배율(`3x/4x/5x`: `1/5/14건` 청산)과 무버퍼 `VolCap4+Buf0`(`3건` 청산)은 모두 청산이 발생한 반면 **`BUIDL_VolCap4_k5_Buf2`만 `0건` 청산(`5.23%`, `SR 1.72`, `3B 8.32% → 3C 3.16%`)**으로 생존. 16종 동일 활성경로 대조에서 `BUIDL` 순수 이자 격차는 `Crypto_Only +3.30%p → Separate +1.95%p → Equity_Only +0.58%p → Dynamic_Shared_Pool +0.05%p`로 단조 감소해 유휴이자와 교차 풀링의 **경제적 대체성**을 확인. |
 
 ---
 
@@ -60,7 +61,7 @@ finda-perp-collateral/
 ├── src/finda_perp/
 │   ├── collateral/              # calendar.py (공식 Fedwire), ledger.py, buffer.py
 │   ├── data_sources/            # binance_crypto.py, binance_tradfi.py
-│   ├── strategies/              # arb_replication.py, carry_sim.py, crowding.py
+│   ├── strategies/              # arb_replication.py, carry_sim.py, equity_carry_sim.py, crowding.py
 │   ├── evaluation.py            # Newey-West HAC, Excess Sharpe, Block Bootstrap, McNemar/Fisher
 │   └── experiments/
 │       ├── collateral_v5.py                     # Fedwire · USYC 면제 · 풀 우선 체결 · SGOV 기준선
@@ -68,6 +69,7 @@ finda-perp-collateral/
 │       ├── carry_robustness_and_empirical.py    # Fedwire 청산 검정 · 2026 실측 RWA APY · 5종목 강건성
 │       ├── carry_vol_only.py                    # 5종목 VolOnly/VolCap4 동적 레버리지 & 외표본 대조군 검정
 │       ├── carry_dynamic_buffer_and_unwind.py   # 두-계정 거래소 현금 버퍼 프론티어 & 현물 매각 민감도
+│       ├── equity_carry_and_shared_pool.py      # Window 3 미국주식·ETF 캐리(T+1) & 크립토·주식 동적 공유 풀
 │       ├── equity_crowding_backtest.py          # 2026 바이낸스 주식 무기한 ①②④ 백테스트 및 부트스트랩
 │       └── audit_binance_coverage.py            # Binance TradFi 활성 종목 및 Vision 5분 OI 커버리지 감사
 ├── data/
@@ -80,6 +82,7 @@ finda-perp-collateral/
     ├── fixtures/sample_event_driven.csv
     ├── test_carry_sim.py
     ├── test_collateral_and_calendar.py
+    ├── test_equity_carry.py
     └── test_evaluation_and_crowding.py
 ```
 
@@ -105,10 +108,13 @@ python -m finda_perp.experiments.carry_robustness_and_empirical
 python -m finda_perp.experiments.carry_vol_only
 python -m finda_perp.experiments.carry_dynamic_buffer_and_unwind
 
-# 5. 2026 바이낸스 주식 무기한 ①②④ 백테스트 및 VolOnly 대조 검정
+# 5. Window 3 (2026) 미국주식·ETF 현선물 캐리(T+1) 및 크립토·주식 동적 공유 풀 통제 비교
+python -m finda_perp.experiments.equity_carry_and_shared_pool
+
+# 6. 2026 바이낸스 주식 무기한 ①②④ 백테스트 및 VolOnly 대조 검정
 python -m finda_perp.experiments.equity_crowding_backtest
 
-# 6. 유동성 버퍼 · 공식 Fedwire · 풀 우선 체결 기준선 (로컬 data/raw/rwa 및 legacy_ps 캐시 필요)
+# 7. 유동성 버퍼 · 공식 Fedwire · 풀 우선 체결 기준선 (로컬 data/raw/rwa 및 legacy_ps 캐시 필요)
 python -m finda_perp.experiments.collateral_v5
 ```
 

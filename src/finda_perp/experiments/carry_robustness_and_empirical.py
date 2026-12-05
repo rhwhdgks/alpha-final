@@ -14,6 +14,7 @@ Outputs written to `results/runs/carry_p0_2x2/`.
 """
 from __future__ import annotations
 
+import datetime
 import json
 import pathlib
 from typing import Dict, List, Tuple
@@ -61,11 +62,11 @@ def load_empirical_rwa_hourly(pool_label: str, times: pd.Series) -> np.ndarray:
     """Strictly causal (D+1 lagged, ffill-only) empirical DefiLlama RWA APY (decimal) aligned to UTC hourly timestamps."""
     rwa = pd.read_csv(RWA_YIELD_CSV)
     sub = rwa[rwa["pool_label"] == pool_label].copy()
-    sub["date"] = pd.to_datetime(sub["date_utc"], utc=True)
+    sub["date"] = pd.to_datetime(sub["date_utc"], utc=True).astype("datetime64[ns, UTC]")
     sub["rate"] = pd.to_numeric(sub["apy_pct"], errors="coerce") / 100.0
     sub = sub.dropna(subset=["date", "rate"]).sort_values("date").drop_duplicates(subset=["date"], keep="last")
-    sub["available_at"] = sub["date"] + pd.Timedelta(days=1)
-    tmp = pd.DataFrame({"time": pd.to_datetime(times, utc=True)})
+    sub["available_at"] = (sub["date"] + datetime.timedelta(days=1)).astype("datetime64[ns, UTC]")
+    tmp = pd.DataFrame({"time": pd.to_datetime(times, utc=True).astype("datetime64[ns, UTC]")})
     merged = pd.merge_asof(
         tmp,
         sub[["available_at", "rate"]].rename(columns={"available_at": "time"}),

@@ -12,7 +12,7 @@
 **공식 모듈 명칭**
 | 모듈 | 코드 위치 | 역할 |
 |---|---|---|
-| **`carry`** (③) | `strategies/arb_replication.py`, `strategies/carry_sim.py` | 시장중립 현물 롱 + 무기한 숏 차익거래 (`BTC·ETH` 및 5대 코인 기준선 + `2026` 주식·ETF 확장) |
+| **`carry`** (③) | `strategies/arb_replication.py`, `strategies/carry_sim.py`, `strategies/equity_carry_sim.py` | 시장중립 현물 롱 + 무기한 숏 차익거래 (`BTC·ETH` 및 5대 코인 기준선 + `2026` 미국주식·ETF `T+1` 확장) |
 | **`crowding_ls`** (①) | `strategies/crowding.py`, `experiments/equity_crowding_backtest.py` | 횡단면 레버리지 쏠림 롱숏 (`0.5 * (z_cs(premium) + z_cs(dlog_oi_qty))`, 달러·베타 중립) |
 | **`orderflow`** (②) | `strategies/crowding.py`, `experiments/equity_crowding_backtest.py` | 정규장 테이커 매수−매도 불균형 (`①` 조건부 한계 증분 검정) |
 | **`crowding_overlay`** (④) | `strategies/crowding.py`, `experiments/equity_crowding_backtest.py` | 쏠림 기반 동적 레버리지 오버레이 (`\|C_i\| > trailing P90` 시 목표 노출 50% 축소) |
@@ -42,4 +42,4 @@
 | **1단계** | 유동성 버퍼 · 공식 Fedwire 달력 · `Pool-First Fill` · 온체인 풀 감사 (`collateral_v5.py`) | **완료** | `BTC 추세` 10% 버퍼 부족률 `46.7% → 13.3%`, `FOMC` `T-2` 예약 `16.3% → 0.0%` |
 | **2단계** | `carry` P0 수정(`carry_sim.py`) · `2×2` 분해 · Fedwire 청산 검정 · 2026 실측 RWA APY · 5종목 강건성 | **완료** | `BTC 4x` 연 `10.85%` (`SR 3.78`), 대기자금 이자 비중 `94.9%`, Fedwire 지연 시 `BTC 10x`·`ETH 5~10x` 청산 유의 급증 |
 | **3단계** | 2026 바이낸스 주식 무기한 50종 ①·②·④ 1회 검정 (`equity_crowding_backtest.py`) | **완료** | ①·②·④ 모두 채택 근거 부족 판정; 꼬리위험 제어는 **`VolOnly` 변동성 스케일링**이 압도적 우위 |
-| **4단계** | 미국주식·ETF 현선물 캐리 + 크립토·주식 공동 국채 담보 풀 통합 검증 | **예정** | 전통 증권사 현물(`T+1`) vs 24/7 주식 무기한 계좌 분리·주말 보충 제약 및 공동 담보 풀 통제 비교 |
+| **4단계** | Window 3 미국주식·ETF 현선물 캐리(`T+1`) + 크립토·주식 동적 공유 풀 통제 비교 (`equity_carry_and_shared_pool.py`) | **완료** | SEC `T+1`·마감 봉 선행 `M_high` 반영 시 `VolCap4+Buf2` 단독 무청산(`5.23%`, `SR 1.72`), `BUIDL` 유휴이자와 교차 풀링의 경제적 대체성 확인 |

@@ -1,7 +1,7 @@
 # 검증 · 회계 · 방법론 감사 및 수정 기록 (`verification_audit_log.md`)
 
-> 최종 갱신: `2026-12-05` · 대상 모듈: `strategies/carry_sim.py`, `experiments/carry_vol_only.py`, `experiments/carry_dynamic_buffer_and_unwind.py`, `tests/test_carry_sim.py`  
-> 최종 검증 상태: 단위 테스트 **27건 전량 통과** · 반영 커밋 기준: `7e667d4`
+> 최종 갱신: `2026-12-05` · 대상 모듈: `strategies/carry_sim.py`, `strategies/equity_carry_sim.py`, `experiments/carry_vol_only.py`, `experiments/carry_dynamic_buffer_and_unwind.py`, `experiments/equity_carry_and_shared_pool.py`, `tests/test_carry_sim.py`, `tests/test_equity_carry.py`  
+> 최종 검증 상태: 단위 테스트 **34건 전량 통과** · 반영 커밋 기준: Window 3 Round 3A/3B 감사 완료
 
 본 문서는 `VolOnly / VolCap4` 동적 레버리지, 두-계정 거래소 현금 버퍼 프론티어, 청산 사건 원장 및 현물 매각 지연 민감도를 구현·검증하는 과정에서 식별된 **코드·회계·통계 P0/P1 결함**과 **수정·회귀 테스트 결과**, 그리고 **보고 가능 주장 범위(Claim Guardrails)**를 기록한다.
 
@@ -32,16 +32,31 @@
 
 ---
 
-## 3. 보고 가능 범위 (Claim Guardrails)
+## 3. 3차 감사: Window 3 미국주식·ETF 현선물 캐리 및 동적 공유 풀 검증 (Round 3A → 3B)
+
+| 등급 | 식별 항목 | 진단 내용 | 적용된 수정 및 검증 |
+|---|---|---|---|
+| **P0** | **마감 봉 `15:00–16:00 ET` 청산 순서 역전** | `16:00 ET` 종가 진입·리밸런싱·퇴장 이후에 같은 봉의 `M_high` 청산을 검사해 기존 숏이 봉중 청산을 회피(`Fixed5x`의 숨은 `MU` 청산 등)하거나 신규 종가 진입이 직전 고가로 오청산될 수 있었음. | 시간봉 내 순서를 **시가(`15:00`) → 봉중 `M_high` 청산(기존 포지션) → 종가(`16:00`) 체결**로 재배치. 수정 후 고정 배율(`3x/4x/5x`)의 청산이 정확히 드러나며 `Fixed5x` 수익률 우위가 역전(`6.03%→1.31%`, 14청산). 회귀 테스트 `test_closing_bar_intrabar_m_high_precedes_close_execution` 추가. |
+| **P0** | **SEC `T+1` 현물 정산 및 배당 미수금 미반영** | 미국 현물 매각대금과 배당이 당일 즉시 가용 현금(`exchange_cash`·`idle_tt`)으로 전환되어 당일 바이낸스 보충·재투자에 사용될 수 있었음. | 단독 원장에 `unsettled_spot_queue`(다음 미국 영업일 `T+1` 만기, 무이자)와 `div_receivable_queue`(`T+15d` 만기, 무이자) 도입. 공유 풀에도 주식 축소·퇴장액의 `T+1` 1영업일 대기(`AvgUnsettledTransit_pct = 5.77%`) 반영. 회귀 테스트 `test_t_plus_1_spot_settlement_and_dividend_receivable` 추가. |
+| **P0** | **청산 후 현물 매각 시각 및 `pending_unwind` 누락** | `15:00 ET` 시가 갭·펀딩 청산 시 당일 `16:00 ET` 매각이 누락되고, 공유 풀이 `active=False`인 미매각 현물(`pending_unwind`)을 즉시 0비중 처리할 수 있었음. | 시가 갭·펀딩 청산(`15:00 ET`, MOC 컷오프 전)은 당일 종가 매각, 봉중 `15:00–16:00` 청산은 다음 정규장 종가 매각으로 분리하고, 공유 풀에서 `pending_unwind` 슬리브를 동결 보존(`held = active \| pending_unwind`). 회귀 테스트 `test_open_gap_liquidation_on_us_close_day_unwinds_same_day_close` 추가. |
+| **P0** | **공유 풀 고정점 `T+1` 대기·수수료 현금보존 & 드리프트 회전율** | 초기 구현이 목표비중 차분만 반영해 가격 드리프트 회전율·실제 `low` 크립토 요율(`2.43bp`)을 반영하지 못했고, 1차 수정본에서도 비중 축소 전 `transit_i` 확정 및 NAV 외 차감으로 암묵적 차입 가능성이 잔존함. | 단조 고정점 반복(`12회`)으로 `w_tot + w_idle_tt + w_extra_buf + transit_i + fee_i == 1.0`을 기계 정밀도로 수렴시키고, `FEE_TIERS["low"]`(`2.43bp`)·실제 배치 명목 스케일·드리프트 비중을 반영. 회귀 테스트 `test_shared_pool_drift_fees_t_plus_1_transit_and_actual_ex_cash` 추가. |
+| **P0** | **공유 풀 `2%` 버퍼 환상 및 `BUIDL vs USDT` 제약 혼입** | 공유 풀이 실제 소진된 슬리브 거래소 현금(`1.1~1.9%`) 대신 상수 `2.0%`를 보고했고, `USDT` 비교에서 Fedwire 제한 해제·고정배율(`Fixed4x`)이 혼입됨. | 실제 슬리브 가중 `ex_cash` 보고(`Actual_AvgExCash_pct = 1.33%`), 동일 Fedwire 제약 대조군 `USDT_SameFedwire_All11Eq`(16종 전 시간봉 활성경로 불일치 `0건` 검증)와 현실 대조군 `USDT_NoFedwire_All11Eq`(주식·크립토 모두 `fedwire_delay=False`) 분리, `W3_END`를 최종 미국 종가(`2026-10-30 19:00 UTC`)에 일치시킴. |
+| **P0** | **pandas 3.0 `merge_asof` 시간단위 정규화** | `equity_carry_sim.py`와 `carry_robustness_and_empirical.py` 로더에서 정수 밀리초·문자열 파싱 키를 단위 통일 없이 `merge_asof`에 전달함. | 두 로더의 모든 조인 키를 명시적 `datetime64[ns, UTC]`로 통일하고 단위 테스트에서 `dtype == "datetime64[ns, UTC]"` 검증 추가. |
+| **P1** | **바이낸스 `rateType` 명시 분리 · 이벤트별 펀딩 정산 · 7월 3일 연휴 버퍼** | `first` 휴리스틱 대신 원자료 `rateType == "Regular"`로 정규 신호를 분리하고, 동시간 복수 마크(`NVDA` 등)의 `sum(fundingRate × markPrice)` 실현 정산과 `7/3` NYSE 휴장 전 동적 버퍼 상향을 반영함. | `load_equity_carry_panel` 및 `simulate_equity_carry` 반영 완료. `Dynamic_Shared_Pool_Weekly` 주간 재배분 민감도 및 매니페스트 재현 메타데이터(`git_head`, `first/last_us_close_ts`) 추가. |
+
+---
+
+## 4. 보고 가능 범위 (Claim Guardrails)
 
 ### 보고 가능 (Verified & Safe to Claim)
-- **청산 감축 효과**: 5종목 공통 `2,222`일 기본 지연 체결 모형(`h=0%`)에서 `VolCap4_k6_LongPre`는 `Fixed_4x` 대비 청산을 `Ideal 42→10건`, `Fedwire RebalOnly 55→12건`, `Both 49→12건`으로 줄였다. 다만 수익률·샤프·낙폭 개선 방향은 레일에 따라 다르다.
-- **상한 없는 `VolOnly(L_max=10x)`의 한계**: `2024.03` 이후 저변동성 구간에서 과잉 레버리지를 유발해 `2024.11` 급등 구간을 제외한 평시(`Post_ExNov24`)에서도 유일하게 청산 `2건`이 발생하므로 보수적 상한(`4x`) 결합이 필요하다.
-- **동일 두-계정 버퍼 프론티어(`Fedwire_Both · VolCap4_k5`)**: `Buf_0pct_TwoBucket` 대비 소액 상시 버퍼 `Static_2pct`가 Full 구간에서 청산 `25→21건`(`p=0.043`), `SR 3.49→4.75`(`p=0.003`), `ES95 0.097%→0.046%`(`p=0.001`)로 개선됐다. 동일 `10%` 명목 기준에서는 `DynBuf_10pct`가 `Static_10pct` 대비 `Post` 연복리(`+0.87%p`)·샤프(`+1.64`)를 유의하게 개선했으나, 전체 구간에서는 청산 최소(`DynBuf_10pct 14건`)와 위험조정 효율(`Static_2pct SR 4.75`) 간 상충관계가 존재한다.
-- **현물 매각 시점 민감도**: `XRP` 동일 5건 청산에서 `next_bar_open`(보수적 1시간 지연)과 `barrier_synced`(시간봉 기반 동시 매도 민감도)는 MDD(`-28.45%` vs `-1.48%`)를 크게 바꾸며, 동시 매도 가정의 Full EW5에서는 세 레일 모두 `Fixed_4x → k5 → k6 → k6_LongPre` 순으로 초과 샤프 점추정치가 상승한다.
+- **Window 1–2 크립토 청산 감축 및 `VolOnly(10x)` 한계**: 5종목 공통 `2,222`일 기본 지연 체결 모형(`h=0%`)에서 `VolCap4_k6_LongPre`는 `Fixed_4x` 대비 청산을 `Ideal 42→10건`, `Fedwire RebalOnly 55→12건`, `Both 49→12건`으로 줄였다. 상한 없는 `VolOnly(10x)`는 `2024.03` 이후 저변동성 구간에서 과잉 레버리지를 유발(`Post_ExNov24` 유일 청산 `2건`)하므로 `4x` 상한 결합이 필요하다.
+- **Window 1–2 두-계정 버퍼 프론티어(`Fedwire_Both · VolCap4_k5`)**: `Buf_0pct_TwoBucket` 대비 소액 상시 버퍼 `Static_2pct`가 Full 구간에서 청산 `25→21건`(`p=0.043`), `SR 3.49→4.75`(`p=0.003`), `ES95 0.097%→0.046%`(`p=0.001`)로 개선됐다. 동일 `10%` 명목 기준에서는 `DynBuf_10pct`가 `Static_10pct` 대비 `Post` 연복리(`+0.87%p`)·샤프(`+1.64`)를 유의하게 개선했으나, 전체 구간에서는 청산 최소(`DynBuf_10pct 14건`)와 위험조정 효율(`Static_2pct SR 4.75`) 간 상충관계가 존재한다.
+- **Window 1–2 현물 매각 시점 민감도**: `XRP` 동일 5건 청산에서 `next_bar_open`과 `barrier_synced`는 MDD(`-28.45%` vs `-1.48%`)를 크게 바꾸며, 동시 매도 가정의 Full EW5에서는 세 레일 모두 `Fixed_4x → k5 → k6 → k6_LongPre` 순으로 초과 샤프 점추정치가 상승한다.
+- **Window 3 미국주식·ETF 캐리 (`2026-05-18 ~ 10-30`, 115 미국 거래일, SEC `T+1` 원장)**: `BUIDL_VolCap4_k5_Buf2`는 3B **`8.32%`**, 3C **`3.16%`**(전체 **`5.23%`**, `SR 1.72`, 청산 `0건`)를 기록했으며, ETF 4종과 단일주 7종 양쪽에서 수익률과 정규 펀딩률(11종 중 10종)이 하락했다. 동일 원장에서 고정 배율(`3x/4x/5x`: `1/5/14건` 청산)과 무버퍼 `VolCap4+Buf0`(`3건` 청산)은 모두 청산이 발생했다.
+- **Window 3 유휴이자 vs 동적 풀링 대체성**: 16종 전 시간봉 동일 활성경로(불일치 `0건`) 기준 `BUIDL` 대 무이자 `USDT`의 CAGR 격차는 `Crypto_Only +3.30%p`, `Separate_Silos_50_50 +1.95%p`, `Equity_Only +0.58%p`, `Dynamic_Shared_Pool +0.05%p`로 배치율 증가에 따라 단조 감소했다. `BUIDL` 하에서는 `T+1` 대기(`5.77%`)와 일별 회전율 수수료(`57.0bp`)로 인해 일별 동적 풀이 50:50 사일로 대비 샤프 개선을 보이지 못했고(`0.88 vs 1.26`), 주간 재배분(`4.72%`, `SR 1.13`)이 일별 재배분(`4.68%`, `SR 0.88`)을 상회했다.
 
 ### 주장 금지 (Unsupported / Out of Scope)
-- "`DynBuf`가 정적 버퍼 전반(`Static_2pct` 포함)을 통계적으로 압도한다" 또는 "`BufferRescues`건의 강제청산을 막았다"(부분 보충 포함 카운터임).
-- "`VolCap4`가 세 레일 모두에서 반복 가능한 외표본 타이밍 알파를 입증했다"(`Post` 우위는 `2024.11` 급등 방어에 집중되어 있으며 `Post_ExNov24`에서는 무차별).
-- "실제 자동 OCO 주문으로 `XRP MDD`를 `-1.48%`까지 보장할 수 있다"(`barrier_synced`는 시간봉 기반 합성 민감도이며, 실제 실현 가능성은 틱·호가 동기화 검증이 필요함).
-- "Fedwire 결제 지연이 투자 성과를 개선한다"(특정 주말·연휴 진입 2건 회피로 인한 표본 우연 효과).
+- "`CME` 상장 또는 `EWMA` 전환이 3C 캐리 수익률 하락을 인과적으로 일으켰다" 또는 "단일주 7종 전부가 CME 처리군이다"(`COIN·MSTR`는 CME 최초 상장 외곽이며 `7/16` USDT/USD 변경·거시 펀딩 압축과 혼재).
+- "`DynBuf`가 정적 버퍼 전반(`Static_2pct` 포함)을 압도한다", "`BufferRescues`건의 강제청산을 막았다", "`VolCap`이나 `BUIDL`이 청산을 무조건 방지한다".
+- "동일 주문·위험예산에서 담보 공유 자체의 알파를 입증했다", "실제 `$10M`을 매일 정확히 `2%` 현금으로 유지하며 기관 호가·시장충격까지 검증했다"(정규화 NAV 기반 배분 모형이며 크립토 활성 1.7% 단일 국면).
+- "`VolCap4`가 세 레일 모두에서 반복 가능한 외표본 타이밍 알파를 입증했다"(`Post` 우위는 `2024.11` 급등 방어에 집중), "Fedwire 결제 지연이 투자 성과를 개선한다", "자동 OCO로 `XRP MDD -1.48%`를 보장할 수 있다".
