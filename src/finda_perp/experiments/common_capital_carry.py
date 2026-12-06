@@ -179,6 +179,50 @@ def _diagnostics(book: pd.DataFrame, start: pd.Timestamp, stop: pd.Timestamp) ->
     return diag
 
 
+def _fixed_order_cells(book, token_rate, periods, policy):
+    """Attribute simple interest off-ledger on one zero-yield execution path."""
+    if not book.index.equals(token_rate.index) or book.idle_yield.ne(0).any():
+        raise ValueError("Fixed-order attribution requires an aligned zero-yield book")
+    bases = book[["idle_accrual_base", "margin_accrual_base", "equity_margin_accrual_base"]]
+    if not np.isfinite(bases).all().all() or (bases < -1e-12).any().any():
+        raise ValueError("Invalid collateral accrual balance")
+    earnings = bases.mul(token_rate, axis=0)
+    rows = []
+    for period in periods:
+        start, end = period["start_close"] - HOUR, period["end_close"] - HOUR
+        elapsed = (book.index > start) & (book.index <= end)
+        start_nav = book.at[start, "nav"]
+        idle, margin, equity_margin = earnings.loc[elapsed].sum().to_numpy() / start_nav
+        baseline = book.at[end, "nav"] / start_nav - 1
+        for has_idle, has_margin in ((False, False), (True, False), (False, True), (True, True)):
+            i = idle if has_idle else 0.0
+            m = margin if has_margin else 0.0
+            rows.append(
+                {
+                    "strategy": policy,
+                    "period": period["period"],
+                    "start_close": period["start_close"],
+                    "end_close": period["end_close"],
+                    "hours": int(elapsed.sum()),
+                    "idle_yield_on": has_idle,
+                    "margin_yield_on": has_margin,
+                    "idle_interest_bp": i * 10000,
+                    "margin_interest_bp": m * 10000,
+                    "equity_margin_interest_bp": equity_margin * 10000 if has_margin else 0.0,
+                    "crypto_margin_interest_bp": (margin - equity_margin) * 10000 if has_margin else 0.0,
+                    "total_interest_bp": (i + m) * 10000,
+                    "period_return_pct": (baseline + i + m) * 100,
+                    "mean_idle_pct_start_nav": bases.loc[elapsed, "idle_accrual_base"].mean()
+                    / start_nav
+                    * 100,
+                    "mean_posted_pct_start_nav": bases.loc[elapsed, "margin_accrual_base"].mean()
+                    / start_nav
+                    * 100,
+                }
+            )
+    return rows
+
+
 def run(output: Path = OUT) -> pd.DataFrame:
     from finda_perp.strategies.common_capital import simulate_common_capital
 
@@ -203,17 +247,21 @@ def run(output: Path = OUT) -> pd.DataFrame:
     output.mkdir(parents=True, exist_ok=True)
     daily, records = _performance((1 + token).cumprod(), closes, rf, "token_only", "BUIDL")
     all_daily = [daily]
+    fixed_order = []
+    policy_inputs = {
+        "volonly": panels,
+        "fixed4": {symbol: panel.assign(leverage=4.0) for symbol, panel in panels.items()},
+        "crowding": _crowding_inputs(crypto, equities, clock),
+    }
     for policy, collateral in (
         ("volonly", "BUIDL"),
         ("fixed4", "BUIDL"),
         ("crowding", "BUIDL"),
         ("volonly", "USDT"),
+        ("fixed4", "USDT"),
+        ("crowding", "USDT"),
     ):
-        inputs = panels
-        if policy == "fixed4":
-            inputs = {symbol: panel.assign(leverage=4.0) for symbol, panel in panels.items()}
-        elif policy == "crowding":
-            inputs = _crowding_inputs(crypto, equities, clock)
+        inputs = policy_inputs[policy]
         rate = token if collateral == "BUIDL" else no_yield
         book, orders = simulate_common_capital(inputs, set(equities), rate, wire, buffer=0.02, cap=0.15)
         if not book.index.equals(clock):
@@ -223,6 +271,8 @@ def run(output: Path = OUT) -> pd.DataFrame:
             raise ValueError("Non-finite balance in common capital book")
         np.testing.assert_allclose(book[cols].sum(axis=1), book.nav, rtol=0, atol=1e-10)
         daily, periods = _performance(book.nav, closes, rf, policy, collateral)
+        if collateral == "USDT":
+            fixed_order.extend(_fixed_order_cells(book, token, periods, policy))
         for row in periods:
             row.update(_diagnostics(book, row["start_close"] - HOUR, row["end_close"] - HOUR))
         records.extend(periods)
@@ -230,6 +280,7 @@ def run(output: Path = OUT) -> pd.DataFrame:
         stem = f"{policy}_{collateral.lower()}"
         book.rename_axis("bar_open_ts").to_csv(output / f"{stem}_hourly.csv")
         orders.to_csv(output / f"{stem}_orders.csv", index=False)
+    pd.DataFrame(fixed_order).to_csv(output / "fixed_order_yield.csv", index=False)
     session_nav = pd.concat(all_daily, ignore_index=True)
     session_nav.to_csv(output / "session_nav.csv", index=False)
     _paired_intervals(session_nav).to_csv(output / "paired_bootstrap.csv", index=False)

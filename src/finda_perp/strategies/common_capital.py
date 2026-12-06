@@ -19,6 +19,9 @@ class _Treasury:
         self.pending = defaultdict(float)
         self.receivable = defaultdict(float)
         self.short, self.spot, self.deposit, self.entry = np.zeros((4, len(symbols)))
+        # Memorandum balance for the fixed-order collateral experiment. The
+        # settled derivative cash ledger also contains funding and cash top-ups.
+        self.posted_principal = np.zeros(len(symbols))
         self.next_resize = np.zeros(len(symbols), dtype=int)
         self.next_entry = np.zeros(len(symbols), dtype=int)
         self.unwind_at = np.zeros(len(symbols), dtype=int)
@@ -185,6 +188,7 @@ class _Treasury:
                     if sale[k] > 0:
                         self.pending[settle(i)] += sale[k]
                     self.deposit[i], self.entry[i] = posted[k], fp[k]
+                    self.posted_principal[i] = posted[k]
                     self.spot[i] = self.short[i] = q[k]
                     self.next_resize[i] = t + interval[i]
                     flow["fees"] += fee_s[k] + fee_p[k]
@@ -213,7 +217,7 @@ class _Treasury:
                     0.0,
                 )
             )
-            self.deposit[i] = self.short[i] = self.entry[i] = 0.0
+            self.deposit[i] = self.short[i] = self.entry[i] = self.posted_principal[i] = 0.0
             self.next_entry[i] = t + 25
             self.unwind_at[i] = t + int(not self.equity[i] or (intrabar and close_auction[i]))
             flow["liquidations"] += 1
@@ -415,9 +419,15 @@ def simulate_common_capital(panels, equity_symbols, token_hourly, wire_open, buf
         # In equity archives some funding is timestamped milliseconds after the
         # opening decision. Apply before high-barrier checks and before auction.
         failed_late = book_events(t, True, now, close, flow)
+        # Post-open/pre-auction bases for the elapsed hour. Equity close fills
+        # start earning next hour. A later high-barrier breach has no timestamp
+        # within the bar, so its margin earns nothing for that hour.
+        flow["idle_accrual_base"] = state.token
         flow["idle_yield"] = state.token * rates[t]
         state.token += flow["idle_yield"]
         failed_high = state.liquidate(mh[t], mmr[t], t, end, close, True, flow)
+        flow["margin_accrual_base"] = state.posted_principal.sum()
+        flow["equity_margin_accrual_base"] = state.posted_principal[eq].sum()
         equity_plan[failed_late | failed_high] = np.nan
 
         # Crypto orders for the next open are decided on the previous crypto

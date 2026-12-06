@@ -97,6 +97,11 @@ def test_cash_buffer_can_top_up_open_short_while_wire_is_closed():
     assert restored.nav == pytest.approx(initial.nav - qty)
     assert restored.cash == pytest.approx(initial.cash - qty)
     assert restored.token == pytest.approx(initial.token)
+    # Funding loss and a subsequent cash rescue affect derivative equity, not
+    # the principal pledged as yield-bearing token collateral at entry.
+    assert initial.margin_accrual_base == pytest.approx(initial.margin)
+    assert ledger.loc[index[24], "margin"] < initial.margin
+    np.testing.assert_allclose(ledger.loc[index[24:27], "margin_accrual_base"], initial.margin)
 
 
 def test_equity_sale_cash_cannot_fund_new_crypto_until_settlement():
@@ -216,3 +221,32 @@ def test_zero_affordable_quantity_cannot_create_an_exit_on_a_flat_symbol():
     other.loc[index[3], "enter"] = True
     _, orders = run({"EQ": first, "CRYPTO": other}, ["EQ"], cap=1.0)
     assert not ((orders.symbol == "CRYPTO") & orders.kind.isin(["enter", "exit"])).any()
+
+
+def test_fixed_order_collateral_income_follows_the_auction_clock():
+    from finda_perp.experiments.common_capital_carry import _fixed_order_cells
+
+    clock = pd.date_range("2026-06-08 18:00", periods=5, freq="h", tz="UTC")
+    equity = constant_market(clock)
+    equity.loc[clock[1], "enter"] = True
+    equity.loc[clock[3], "exit"] = True
+    book, _ = run({"EQ": equity}, ["EQ"], cap=0.5)
+    # Entry is at the end of bar 1. Exit at the end of bar 3 earns through bar 3.
+    np.testing.assert_allclose(book.margin_accrual_base, [0, 0, 0.1, 0.1, 0])
+    np.testing.assert_allclose(book.equity_margin_accrual_base, book.margin_accrual_base)
+    rates = pd.Series([0.5, 0.2, 0.01, 0.02, 0.03], index=clock)
+    # First close excludes all flows in bar 1, including its unusually high rate.
+    periods = [{"period": "sample", "start_close": clock[2], "end_close": clock[4]}]
+    rows = pd.DataFrame(_fixed_order_cells(book, rates, periods, "volonly")).set_index(
+        ["idle_yield_on", "margin_yield_on"]
+    )
+    both = rows.loc[(True, True)]
+    assert both.margin_interest_bp == pytest.approx(30.0)
+    assert both.equity_margin_interest_bp == pytest.approx(30.0)
+    assert both.crypto_margin_interest_bp == pytest.approx(0.0)
+    idle_bp = (book.idle_accrual_base.loc[clock[2:4]] * rates.loc[clock[2:4]]).sum() * 10000
+    assert both.idle_interest_bp == pytest.approx(idle_bp)
+    assert both.period_return_pct == pytest.approx((idle_bp + 30) / 100)
+    assert rows.loc[(False, False), "period_return_pct"] == pytest.approx(0)
+    assert rows.loc[(True, False), "total_interest_bp"] == pytest.approx(idle_bp)
+    assert rows.loc[(False, True), "total_interest_bp"] == pytest.approx(30)
