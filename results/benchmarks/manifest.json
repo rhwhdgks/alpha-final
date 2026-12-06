@@ -35,5 +35,33 @@
       "bytes": 2965,
       "sha256": "30fb325c01d2b40c776f6b27c7b40f408f4c14e22a6a338b3860b1f863dfc3c6"
     }
-  ]
+  ],
+  "joint_carry_overlay": {
+    "implementation_commit": "64bedc0",
+    "module": "finda_perp.experiments.joint_carry_overlay",
+    "python": "3.12.3",
+    "pandas": "2.3.3",
+    "numpy": "2.5.5",
+    "primary": {
+      "sessions": 115,
+      "manifest_sha256": "7624d922684bb6b103bdb1a55893becdd2b69f7167a0dc32cc252e1bd4a0f280",
+      "csv_sha256": {
+        "performance.csv": "9144a92b881406bfee429e799d8d7845e3b2ea21037a43d79a02caef832622c1",
+        "paired.csv": "6669d63dd65503517cf989dbcd89abca2cb37377eea3b3be0f817bcfb3cec25b",
+        "collateral_2x2.csv": "c916b239828ebe47b09f3236745dd20b6cd999d7201c83ac6892649e5d4f2b44",
+        "architectures.csv": "efd03f836e89a15e7ebdd1c5f768b5f8db78fc03504aca6671713eaae88152e2",
+        "pool_interaction.csv": "2aa6624ae74c5fef7eefca470280f1ae1f0c4360c97245698d0af574f933f614",
+        "daily.csv": "27b9e385ba807b4e0215c0127bb2992c26de5840aff8626a4cea22f7f33b45b7"
+      }
+    },
+    "november": {
+      "sessions": 15,
+      "manifest_sha256": "db868cb75acec46c0553f2cd225824c04845c684d9b42200845e21763cb5c40b",
+      "csv_sha256": {
+        "performance.csv": "41603fee2f73f4ad1e9847090da037c9c2bf5156ce34d1663409f5fc29c87d59",
+        "architectures.csv": "64ff2d90cdd8d9fcf5f54584921e73245b78e6b580b0d3e080ad022538a9e5da",
+        "daily.csv": "a5c3ebd396a00c3413b5440af09cf173c82c3fc2792a14407fb8fc5924b65320"
+      }
+    }
+  }
 }
