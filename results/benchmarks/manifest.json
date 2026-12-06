@@ -156,5 +156,24 @@
       "carry_liquidity_coverage/decisions.csv": "21a90e77072a9aa0d9623b3d5956b59f7a82061081c9ad3148798e12f4f52f1b",
       "carry_liquidity_coverage/summary.csv": "dd452e4a20d63dec095d76cadb8d65ef062f0d136b98658aaf027b074382733a"
     }
+  },
+  "common_capital_carry": {
+    "modules": [
+      "finda_perp.experiments.common_capital_carry",
+      "finda_perp.experiments.common_capital_buffer_audit",
+      "finda_perp.experiments.common_capital_execution_audit"
+    ],
+    "valuation_window_utc": [
+      "2026-05-18T20:00:00Z",
+      "2026-11-20T21:00:00Z"
+    ],
+    "buidl_pool": "b663ca59-c7e6-4435-ae4a-28d339ce6a15",
+    "csv_sha256": {
+      "summary.csv": "7151f474152d1e8dee2949133aa240ef902837314b6c70a50465e932a37819ce",
+      "fixed_order_yield.csv": "0c5ac8817f2eb3a447cf420f7cd376e352644d862d6868694a54306753dbd814",
+      "session_nav.csv": "2c5bca9034b015a072d7d98878422a272bdc15c4ec6d31b4f56aa7aa096ed519",
+      "volonly_idle_only_buffer_audit.csv": "41ff566f3408a6f31cfaa8a363c9e5f1c15938ea10455b70b5e1b3fb0b560ff7",
+      "execution_audit.csv": "0b8194ce3e63d7c28bc53c3ec65a9295a87d197f97088b04871b69f52efa3db6"
+    }
   }
 }

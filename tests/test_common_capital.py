@@ -250,3 +250,13 @@ def test_fixed_order_collateral_income_follows_the_auction_clock():
     assert rows.loc[(False, False), "period_return_pct"] == pytest.approx(0)
     assert rows.loc[(True, False), "total_interest_bp"] == pytest.approx(idle_bp)
     assert rows.loc[(False, True), "total_interest_bp"] == pytest.approx(30)
+
+
+def test_buidl_effective_apy_recovers_provider_daily_accrual(monkeypatch):
+    from finda_perp.experiments import common_capital_carry as carry
+
+    daily = 0.00012
+    apy = np.expm1(365 * np.log1p(daily))
+    clock = pd.date_range("2026-06-08", periods=24, freq="h", tz="UTC")
+    monkeypatch.setattr(carry, "load_empirical_rwa_hourly", lambda _pool, _times: np.full(len(clock), apy))
+    assert (1 + carry.buidl_hourly_return(clock)).prod() - 1 == pytest.approx(daily, abs=1e-14)

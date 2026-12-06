@@ -59,6 +59,14 @@ def _crowding_inputs(crypto: dict, equity: dict, clock: pd.DatetimeIndex) -> dic
     return scales
 
 
+def buidl_hourly_return(clock: pd.DatetimeIndex) -> pd.Series:
+    """Invert the provider's daily compounded APY to a one-hour effective rate."""
+    annual = load_empirical_rwa_hourly("BUIDL_eth", pd.Series(clock))
+    if not np.isfinite(annual).all() or (annual <= -1).any():
+        raise ValueError("Invalid annual BUIDL yield")
+    return pd.Series(np.expm1(np.log1p(annual) / HOURS_PER_YEAR), index=clock)
+
+
 def _calendar(equities: dict[str, pd.DataFrame]) -> pd.DatetimeIndex:
     calendars = [panel.index[panel.is_us_close] for panel in equities.values()]
     closes = calendars[0]
@@ -239,9 +247,7 @@ def run(output: Path = OUT) -> pd.DataFrame:
         if not panel.index.equals(clock) or not np.allclose(panel.rf_h, rf, rtol=0, atol=1e-12):
             raise ValueError(f"{symbol} disagrees with common time or risk-free grid")
     timestamps = pd.Series(clock)
-    token = pd.Series(load_empirical_rwa_hourly("BUIDL_eth", timestamps) / HOURS_PER_YEAR, index=clock)
-    if not np.isfinite(token).all():
-        raise ValueError("Missing hourly BUIDL return")
+    token = buidl_hourly_return(clock)
     wire = pd.Series(build_fedwire_hourly_mask(timestamps), index=clock)
     no_yield = pd.Series(0.0, index=clock)
     output.mkdir(parents=True, exist_ok=True)
