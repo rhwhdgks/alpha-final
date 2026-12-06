@@ -382,12 +382,16 @@ def simulate_carry_p0_fixed(
     force_two_bucket: bool = False,
     spot_unwind_mode: str = "next_bar_open",
     deployment_scale: Optional[np.ndarray] = None,
+    reserve_per_notional: Optional[np.ndarray] = None,
 ) -> Tuple[dict, pd.DataFrame]:
     """Run P0-fixed long-spot / short-perp hourly carry simulation.
 
     Required columns in `df` (sorted ascending by UTC `time`):
       `time`, `S_open`, `S_close`, `F_open`, `F_close`, `M_open`, `M_high`, `fr`, `has_funding`, `dtb3`.
       Optional: `funding_mark`, `mark_missing`.
+    `reserve_per_notional[t]` is a precomputed, already-lagged rate for the
+    opening fill at t. The funded position targets rate × trade notional in
+    separate zero-interest exchange cash on entry and scheduled rebalances.
     """
     if leverage <= 0.0:
         raise ValueError("leverage must be positive")
@@ -416,11 +420,19 @@ def simulate_carry_p0_fixed(
             raise ValueError("exchange_buffer_schedule must contain values in [0, 1)")
     else:
         buf_sched = np.full(n, float(exchange_buffer_target), dtype=float)
+    if reserve_per_notional is not None:
+        reserve_per_notional = np.asarray(reserve_per_notional, dtype=float)
+        if (reserve_per_notional.shape != (n,) or np.any(np.isinf(reserve_per_notional))
+                or np.any(reserve_per_notional < 0.0)):
+            raise ValueError("reserve_per_notional must contain one nonnegative rate or NaN per bar")
+        if exchange_buffer_target != 0 or exchange_buffer_schedule is not None or allow_spot_proceeds_for_topup:
+            raise ValueError("Notional cash reserves require separate accounts and replace the NAV-based buffer")
     use_two_bucket = bool(
         force_two_bucket
         or exchange_buffer_target > 0.0
         or exchange_buffer_schedule is not None
         or allow_spot_proceeds_for_topup
+        or reserve_per_notional is not None
     )
     scale_sched = None
     if deployment_scale is not None:
@@ -647,6 +659,7 @@ def simulate_carry_p0_fixed(
         if np.isfinite(f_o) and f_o > 0.0:
             last_f_price = f_o
         prices_open_ok = np.isfinite(s_o) and np.isfinite(f_o) and s_o > 0.0 and f_o > 0.0
+        reserve_rate = float(reserve_per_notional[t]) if reserve_per_notional is not None else 0.0
 
         # 1. Causal post-liquidation spot unwind at bar t OPEN
         if pending_spot_unwind and spot_qty > 0.0 and np.isfinite(s_o) and s_o > 0.0:
@@ -744,14 +757,27 @@ def simulate_carry_p0_fixed(
                         curr_perp_total = h * margin_principal + eff_perp
 
                         if fedwire_rebal_available[t]:
-                            # Fedwire OPEN: full rebalance reserving b_t * v_curr in exchange_cash
+                            margin_unit = f_o / (lev_t * (1.0 - h))
+                            reserve_unit = reserve_rate * f_o
+                            retained_cash = 0.0
+                            reserve_known = np.isfinite(reserve_rate)
+                            if not reserve_known:
+                                # A gap in mark history is not a zero-risk forecast.
+                                # Preserve exchange cash and margin per surviving
+                                # unit while allowing funded, reduce-only orders.
+                                reserve_unit = 0.0
+                                retained_cash = exchange_cash
+                                margin_unit = max(margin_unit, curr_perp_total / q_old)
+                            a = s_o + margin_unit + reserve_unit
                             w_deploy = (1.0 - b_t) * v_curr if use_two_bucket else v_curr
-                            w_deploy *= size_scale
+                            w_deploy = max(0.0, w_deploy - retained_cash) * size_scale
                             if w_deploy >= a * q_old:
                                 q_new = (w_deploy + b * q_old) / (a + b)
                             else:
                                 q_new = max(0.0, (w_deploy - b * q_old) / (a - b)) if (a > b) else 0.0
-                            m_target = q_new * f_o / (lev_t * (1.0 - h))
+                            if not reserve_known:
+                                q_new = min(q_new, q_old)
+                            m_target = q_new * f_o / (lev_t * (1.0 - h)) if reserve_known else q_new * margin_unit
                             if v_curr > 0.0 and q_new > 0.0:
                                 fee = b * abs(q_new - q_old)
                                 tot_fees += fee
@@ -762,7 +788,8 @@ def simulate_carry_p0_fixed(
                                 perp_cash = 0.0
                                 leftover = max(0.0, v_curr - fee - q_new * s_o - margin_principal)
                                 if use_two_bucket:
-                                    exchange_cash = min(leftover, b_t * v_curr)
+                                    target_cash = b_t * v_curr + reserve_unit * q_new + retained_cash
+                                    exchange_cash = min(leftover, target_cash)
                                     idle_cash = max(0.0, leftover - exchange_cash)
                                     applied_buf_target = b_t
                                 else:
@@ -853,6 +880,7 @@ def simulate_carry_p0_fixed(
                     and sig_rho > threshold
                     and cur_ns >= cooldown_until_ns
                     and tot_c_entry > 1e-9
+                    and np.isfinite(reserve_rate)
                 ):
                     if not fedwire_entry_available[t]:
                         # External idle tokens cannot redeem for fresh entry while Fedwire is closed
@@ -861,6 +889,7 @@ def simulate_carry_p0_fixed(
                             in_entry_delay_episode = True
                     else:
                         denom = s_o + f_o / (lev_t * (1.0 - h)) + c_s * s_o + c_f * f_o
+                        denom += reserve_rate * f_o
                         w_deploy = (1.0 - b_t) * tot_c_entry if use_two_bucket else tot_c_entry
                         w_deploy *= size_scale
                         q_new = w_deploy / denom
@@ -874,7 +903,7 @@ def simulate_carry_p0_fixed(
                         perp_cash = 0.0
                         leftover = max(0.0, tot_c_entry - fee - q_new * s_o - m_new)
                         if use_two_bucket:
-                            exchange_cash = min(leftover, b_t * tot_c_entry)
+                            exchange_cash = min(leftover, b_t * tot_c_entry + reserve_rate * f_o * q_new)
                             idle_cash = max(0.0, leftover - exchange_cash)
                             applied_buf_target = b_t
                         else:

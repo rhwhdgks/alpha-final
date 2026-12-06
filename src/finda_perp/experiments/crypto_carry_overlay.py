@@ -210,23 +210,65 @@ def _extend_crypto_panels(panels: dict[str, pd.DataFrame], end: pd.Timestamp) ->
     return sorted(sources, key=lambda x: x["path"])
 
 
+def _repair_missing_study_marks(history, symbol, start, end):
+    """Patch only absent mark observations from matching official daily archives in memory."""
+    cols = ["M_open", "M_high", "M_low", "M_close"]
+    in_window = history["time"].between(start, end)
+    gaps = in_window & history[cols].isna().any(axis=1)
+    if not gaps.any():
+        return history, []
+    patched = history.copy()
+    receipts = []
+    for day in history.loc[gaps, "time"].dt.normalize().unique():
+        relative = f"daily/markPriceKlines/{symbol}/1h/{symbol}-1h-{day:%Y-%m-%d}.zip"
+        try:
+            _, digest, size = _cache_archive(relative)
+        except HTTPError as exc:
+            if exc.code != 404:
+                raise
+            receipts.append({"url": f"{BASE}/{relative}", "status": "missing"})
+            continue
+        source = _parse_kline_zip((CACHE / relative).read_bytes())
+        source.index = pd.to_datetime(source["open_time_ms"], unit="ms", utc=True)
+        if source.index.has_duplicates or not (source.index.normalize() == day).all():
+            raise ValueError(f"Invalid daily mark archive {relative}")
+        ids = patched.index[gaps & patched.time.dt.normalize().eq(day)]
+        timestamps = pd.DatetimeIndex(patched.loc[ids, "time"])
+        restored = pd.Series(False, index=ids)
+        for col in cols:
+            original = patched.loc[ids, col]
+            replacement = source[col[2:]].reindex(timestamps)
+            replacement.index = ids
+            missing = original.isna() & replacement.gt(0) & np.isfinite(replacement)
+            patched.loc[ids[missing], col] = replacement[missing]
+            restored |= missing
+        patched.loc[ids, "mark_missing"] = patched.loc[ids, ["M_high", "M_low"]].isna().any(axis=1)
+        receipts.append({"url": f"{BASE}/{relative}", "sha256": digest, "bytes": size,
+                         "restored_bars_utc": patched.loc[ids[restored], "time"].astype(str).tolist()})
+    return patched, receipts
+
+
 def run_crypto(collateral: str = "BUIDL", buffer: float = 0.02,
-               end="2026-10-30 19:00+00:00") -> tuple[pd.DataFrame, dict]:
+               end="2026-10-30 19:00+00:00", cash_rule: str | None = None,
+               only_volonly: bool = False, repair_mark_gaps: bool = False) -> tuple[pd.DataFrame, dict]:
     """Simulate independent funded sleeves on the common Window 3 hourly grid."""
     from finda_perp.strategies.carry_overlay import carry_crowding_scales
 
+    if cash_rule not in {None, "horizon95"}:
+        raise ValueError("Unknown crypto cash rule")
     if collateral not in {"BUIDL", "USYC", "USDT"}:
         raise ValueError("Choose BUIDL, USYC or USDT")
     start = pd.Timestamp("2026-05-16", tz="UTC")
     end = pd.to_datetime(end, utc=True)
-    days = pd.date_range(pd.Timestamp("2026-03-01", tz="UTC"), end.normalize(), freq="D")
-    manifest = fetch_crypto_archives(end=str(end.date()))
-    premium, oi_qty, manifest = _daily_crypto_features(manifest, days)
-    manifest_path = CACHE / f"archive_manifest_{end:%Y-%m-%d}.csv"
-    tmp_path = manifest_path.with_suffix(f".{os.getpid()}.tmp")
-    manifest.to_csv(tmp_path, index=False)
-    os.replace(tmp_path, manifest_path)
-    _, scale, valid = carry_crowding_scales(premium, oi_qty)
+    if not only_volonly:
+        days = pd.date_range(pd.Timestamp("2026-03-01", tz="UTC"), end.normalize(), freq="D")
+        manifest = fetch_crypto_archives(end=str(end.date()))
+        premium, oi_qty, manifest = _daily_crypto_features(manifest, days)
+        manifest_path = CACHE / f"archive_manifest_{end:%Y-%m-%d}.csv"
+        tmp_path = manifest_path.with_suffix(f".{os.getpid()}.tmp")
+        manifest.to_csv(tmp_path, index=False)
+        os.replace(tmp_path, manifest_path)
+        _, scale, valid = carry_crowding_scales(premium, oi_qty)
     spec = CollateralSpec(
         name=collateral, idle_yield_mode="empirical" if collateral != "USDT" else "zero",
         margin_yield_mode="zero", haircut=0, fee_drag_ann=0,
@@ -238,22 +280,34 @@ def run_crypto(collateral: str = "BUIDL", buffer: float = 0.02,
     extension_sources = _extend_crypto_panels(panels, end)
     frames = []
     signal_counts = {}
+    mark_receipts = []
     for symbol in SYMBOLS:
         history = panels[symbol]
+        if repair_mark_gaps:
+            history, receipts = _repair_missing_study_marks(history, symbol, start - pd.Timedelta(days=21), end)
+            mark_receipts.extend(receipts)
         window = history["time"].between(start, end)
         df = history[window].reset_index(drop=True)
         if not pd.DatetimeIndex(df["time"]).equals(pd.date_range(start, end, freq="h")):
             raise ValueError(f"Incomplete hourly grid for {symbol}")
-        # UTC day D closes just before D+1 00:00. A completed score enters that
-        # day's decision schedule; simulator first consumes it at the 01:00 fill.
-        session = pd.DatetimeIndex(df["time"].dt.normalize() - pd.Timedelta(days=1))
-        crowd = scale[symbol].reindex(session).to_numpy()
-        covered = valid[symbol].reindex(session).to_numpy()
+        if not only_volonly:
+            # UTC day D closes just before D+1 00:00. A completed score enters that
+            # day's decision schedule; simulator first consumes it at the 01:00 fill.
+            session = pd.DatetimeIndex(df["time"].dt.normalize() - pd.Timedelta(days=1))
+            crowd = scale[symbol].reindex(session).to_numpy()
+            covered = valid[symbol].reindex(session).to_numpy()
         vol = compute_vol_only_leverage_schedule(history, k_sigma=5.0, l_max=4.0)[window]
         pool = {"BUIDL": "BUIDL_eth", "USYC": "USYC_bsc"}.get(collateral)
         rate = load_empirical_rwa_hourly(pool, df["time"]) if pool else None
+        reserve_rate = None
+        if cash_rule == "horizon95":
+            from finda_perp.collateral.cash_policy import horizon_risk_rates
+            warm = history.loc[history.time.between(start - pd.Timedelta(days=21), end)]
+            all_rates = horizon_risk_rates(warm["time"], warm["M_close"])
+            reserve_rate = np.asarray(all_rates)[warm.time.ge(start).to_numpy()]
         policies = {}
-        for label in ("fixed4", "volonly", "crowding", "fixed_matched", "vol_matched"):
+        labels = ("volonly",) if only_volonly else ("fixed4", "volonly", "crowding", "fixed_matched", "vol_matched")
+        for label in labels:
             size = None
             lev = vol if label in {"volonly", "vol_matched"} else None
             if label == "crowding":
@@ -264,7 +318,8 @@ def run_crypto(collateral: str = "BUIDL", buffer: float = 0.02,
             _, out = simulate_carry_p0_fixed(
                 df, leverage=4.0, spec=spec, tier="low", rebal_hours=24.0,
                 leverage_schedule=lev, deployment_scale=size, custom_idle_ann=rate,
-                force_two_bucket=True, exchange_buffer_target=buffer,
+                force_two_bucket=True, exchange_buffer_target=buffer if cash_rule is None else 0.0,
+                reserve_per_notional=reserve_rate,
             )
             policies[label] = out
             out["policy"] = label
@@ -275,25 +330,36 @@ def run_crypto(collateral: str = "BUIDL", buffer: float = 0.02,
             out["deployed"] = (out["nav"] - out["idle_bal"] - out["idle_yield"] - out["ex_cash"]).clip(lower=0)
             out.attrs.clear()  # ledger metadata belongs to the individual sleeve
             frames.append(out)
-        known = pd.Index(session.unique())
-        signal_counts[symbol] = {
-            "source_days": len(known),
-            "oi_days": int(oi_qty[symbol].reindex(known).notna().sum()),
-            "premium_days": int(premium[symbol].reindex(known).notna().sum()),
-            "valid_p90_days": int(valid[symbol].reindex(known).sum()),
-            "trigger_days": int(scale[symbol].reindex(known).lt(1).sum()),
-            "valid_decision_hours": int(covered.sum()),
-        }
+        if not only_volonly:
+            known = pd.Index(session.unique())
+            signal_counts[symbol] = {
+                "source_days": len(known),
+                "oi_days": int(oi_qty[symbol].reindex(known).notna().sum()),
+                "premium_days": int(premium[symbol].reindex(known).notna().sum()),
+                "valid_p90_days": int(valid[symbol].reindex(known).sum()),
+                "trigger_days": int(scale[symbol].reindex(known).lt(1).sum()),
+                "valid_decision_hours": int(covered.sum()),
+            }
+        if reserve_rate is not None:
+            signal_counts.setdefault(symbol, {})["missing_reserve_hours"] = int(np.isnan(reserve_rate).sum())
     diagnostics = {
-        "archives": len(manifest),
         "extension_sources": len(extension_sources),
-        "archive_source": BASE,
-        "source_manifest_sha256": hashlib.sha256(manifest.to_csv(index=False).encode()).hexdigest(),
+        "cash_rule": cash_rule or "fixed_buffer",
         "size_rule": "Same-unit spot and perp, scaled deployable cash at entries and funded 24h rebalances. Closed Fedwire allows existing-buffer topups only.",
-        "matching": "Per symbol cumulative realized end-bar short notional/NAV for crowd divided by unscaled base, excluding current fill bar; max scale 1.",
-        "feature_timing": "D 23:00 UTC 1h premium close, latest D 23:45-23:55 UTC contract OI; earliest fill D+1 01:00 UTC. Historical observation timestamps, not archive posting times.",
         "signal_counts": signal_counts,
     }
+    if not only_volonly:
+        diagnostics.update({
+            "archives": len(manifest),
+            "archive_source": BASE,
+            "source_manifest_sha256": hashlib.sha256(manifest.to_csv(index=False).encode()).hexdigest(),
+            "matching": "Per symbol cumulative realized end-bar short notional/NAV for crowd divided by unscaled base, excluding current fill bar; max scale 1.",
+            "feature_timing": "D 23:00 UTC 1h premium close, latest D 23:45-23:55 UTC contract OI; earliest fill D+1 01:00 UTC. Historical observation timestamps, not archive posting times.",
+        })
+    if cash_rule == "horizon95":
+        diagnostics["reserve_basis"] = "Lagged hourly mark risk × paired short quantity × perp opening trade price, recomputed only at funded entry/rebalance; flat target zero with sweeps when open."
+    if repair_mark_gaps:
+        diagnostics["mark_gap_archives"] = mark_receipts
     if extension_sources:
         source_path = CACHE / f"market_manifest_{end:%Y-%m-%d}.csv"
         source_csv = pd.DataFrame(extension_sources).to_csv(index=False)

@@ -20,9 +20,11 @@ OUT = ROOT / "results" / "runs" / "carry_buffer_attribution_conference"
 LEGACY_OUT = ROOT / "results" / "runs" / "carry_buffer_attribution"
 
 
-def evaluate(start_bar, end_bar, buffer, *, include_soxl=False):
-    crypto, _ = run_crypto(collateral="BUIDL", buffer=buffer, end=end_bar)
-    equity, _ = run_equity(collateral="BUIDL", buffer=buffer, end=end_bar, include_soxl=include_soxl)
+def evaluate(start_bar, end_bar, buffer, *, include_soxl=False, cash_rule=None, liquidity_study=False):
+    params = dict(collateral="BUIDL", buffer=buffer, end=end_bar, only_volonly=True)
+    crypto_rule = "horizon95" if cash_rule == "horizon95" else None
+    crypto, crypto_audit = run_crypto(**params, cash_rule=crypto_rule, repair_mark_gaps=liquidity_study)
+    equity, _ = run_equity(**params, include_soxl=include_soxl, cash_rule=cash_rule)
     closes = pd.DatetimeIndex(equity.loc[equity.is_us_close, "time"].unique()).sort_values()
     closes = closes[closes >= start_bar]
     if len(closes) < 2 or closes[0] != start_bar or closes[-1] != end_bar:
@@ -108,26 +110,73 @@ def evaluate(start_bar, end_bar, buffer, *, include_soxl=False):
             # Timestamps label the opening of the hour ending at the equity close.
             known_at = streak.index[0] + pd.Timedelta(hours=1)
             events.loc[(ts, symbol), "first_rejection_lead_hours"] = (ts - known_at).total_seconds() / 3600
-    return summary, {
+    details = {
         "assets": per_asset.reset_index(), "daily": day, "peak": peak,
         "events": events.reset_index().rename(columns={"time": "bar_start"}),
     }
+    if liquidity_study:
+        market_rows = []
+        for market, market_assets in per_asset.groupby("market"):
+            w = weights.loc[market_assets.index]
+            market_day = portfolio_rows(book, closes, w / w.sum(), market)
+            market_rows.append(summarize_sleeves(market_day, market, "volonly", "BUIDL", buffer, elapsed))
+        details["markets"] = pd.DataFrame(market_rows)
+        summary["equity_order_rejections"] = int(held.loc[held.market == "equity", "order_rejected"].sum())
+        summary["sessions_with_target_shortfall"] = int((day.max_unfunded_margin > 1e-10).sum())
+        eq = held.loc[held.market == "equity"]
+        filled = eq.loc[eq.planned_cash_target.gt(0) & ~eq.order_rejected.astype(bool)]
+        summary["equity_positive_reserve_fills"] = len(filled)
+        summary["equity_reserve_under_target_at_fill"] = int(
+            (filled.ex_cash < filled.planned_cash_target - 1e-10).sum()
+        )
+        if len(filled):
+            short = (filled.planned_cash_target - filled.ex_cash).clip(lower=0)
+            summary["equity_unfilled_pct_of_requested_reserve"] = 100 * short.sum() / filled.planned_cash_target.sum()
+        archives = []
+        for receipt in crypto_audit.get("mark_gap_archives", []):
+            archives.append({
+                "url": receipt["url"], "sha256": receipt.get("sha256"),
+                "restored_hours": len(receipt.get("restored_bars_utc", [])),
+            })
+        details["mark_archives"] = pd.DataFrame(archives)
+        if cash_rule == "horizon95":
+            summary["crypto_missing_rate_symbol_hours"] = sum(
+                row["missing_reserve_hours"] for row in crypto_audit["signal_counts"].values()
+            )
+            decisions = held.loc[(held.market == "equity") & held.is_us_close.eq(True)]
+            summary["equity_missing_rate_decisions"] = int(decisions.reserve_rate_at_decision.isna().sum())
+    return summary, details
 
 
-def main(*, include_soxl=False):
+def main(*, include_soxl=False, liquidity_study=False):
     periods = {
         "primary": (pd.Timestamp("2026-05-18 19:00Z"), CLOCK[-1]),
         "extension": (CLOCK[-1], pd.Timestamp("2026-11-20 20:00Z")),
     }
     summaries = []
     tables = {name: [] for name in ("assets", "daily", "peak", "events")}
+    scenarios = [(f"fixed{buffer:.0%}", buffer, None) for buffer in (0.0, 0.02, 0.05)]
+    if liquidity_study:
+        if include_soxl:
+            raise ValueError("The horizon policy protocol uses the 15-asset ex-SOXL universe")
+        tables["markets"] = []
+        tables["mark_archives"] = []
+        scenarios.extend([("horizon95", 0.0, "horizon95"), ("weekend10", 0.0, "weekend10"),
+                          ("fixed2_settled", 0.02, "fixed2_settled")])
     for period, (start, end) in periods.items():
-        for buffer in (0.0, 0.02, 0.05):
-            summary, detail = evaluate(start, end, buffer, include_soxl=include_soxl)
-            summaries.append(dict(period=period, **summary))
+        for label, buffer, rule in scenarios:
+            summary, detail = evaluate(start, end, buffer, include_soxl=include_soxl, cash_rule=rule,
+                                       liquidity_study=liquidity_study)
+            tags = dict(period=period, buffer=buffer)
+            if liquidity_study:
+                tags["cash_policy"] = label
+                print(period, label, flush=True)
+            summaries.append({"period": period, **summary, **tags})
             for name, frame in detail.items():
-                tables[name].append(frame.assign(period=period, buffer=buffer))
+                tables[name].append(frame.assign(**tags))
     out = LEGACY_OUT if include_soxl else OUT
+    if liquidity_study:
+        out = ROOT / "results" / "runs" / "carry_liquidity_policy"
     out.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(summaries).to_csv(out / "totals.csv", index=False)
     for name, frames in tables.items():
@@ -137,4 +186,6 @@ def main(*, include_soxl=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--include-soxl", action="store_true", help="Reproduce the legacy 11-equity sample.")
-    main(include_soxl=parser.parse_args().include_soxl)
+    parser.add_argument("--liquidity-rules", action="store_true", help="Compare horizon and equity weekend reserves")
+    args = parser.parse_args()
+    main(include_soxl=args.include_soxl, liquidity_study=args.liquidity_rules)

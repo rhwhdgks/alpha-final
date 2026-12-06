@@ -10,6 +10,7 @@ import pandas as pd
 from finda_perp.data_sources.binance_tradfi import (
     TRADFI_RAW_DIR, build_nyse_trading_dates_2026, us_market_close_utc,
 )
+from finda_perp.collateral.cash_policy import horizon_risk_rates
 from finda_perp.experiments.carry_robustness_and_empirical import load_empirical_rwa_hourly
 from finda_perp.strategies.carry_overlay import carry_crowding_scales
 from finda_perp.strategies.equity_carry_sim import (
@@ -24,6 +25,17 @@ POLICIES = ("fixed4", "volonly", "crowding", "fixed_matched", "vol_matched")
 def invested_equity_symbols(include_soxl: bool = False) -> tuple[str, ...]:
     """Return the investment universe; crowding is always measured on the archived panel."""
     return tuple(symbol for symbol in ALL_EQUITY_SYMBOLS if include_soxl or symbol != "SOXL")
+
+
+def weekend_cash_rates(times: pd.Series, close_bars: pd.Series) -> np.ndarray:
+    """Reserve 10% at the last scheduled NYSE auction before each weekend."""
+    dates = pd.DatetimeIndex(times).tz_convert("America/New_York").tz_localize(None).normalize()
+    sessions = build_nyse_trading_dates_2026(
+        dates.min().date().isoformat(), (dates.max() + pd.Timedelta(days=8)).date().isoformat(),
+    )
+    weeks = sessions.to_period("W-SUN")
+    last = sessions[:-1][weeks[:-1] != weeks[1:]]
+    return np.where(dates.isin(last) & np.asarray(close_bars, dtype=bool), 0.10, 0.0)
 
 
 @lru_cache(maxsize=1)
@@ -58,15 +70,22 @@ def equity_session_crowding(end: pd.Timestamp = END) -> tuple[pd.DataFrame, pd.D
 def run_equity(
     collateral: str = "BUIDL", buffer: float = 0.02, pretrade_sizing_reserve: float = 0.0,
     start: pd.Timestamp = START, end: pd.Timestamp = END, include_soxl: bool = False,
+    cash_rule: str | None = None, only_volonly: bool = False,
 ) -> tuple[pd.DataFrame, dict]:
-    """Start each independent sleeve at one unit of NAV and return hourly end-bar state."""
+    """Start at NAV=1; a named cash rule replaces the fixed NAV buffer."""
     if collateral not in ("BUIDL", "USDT", "USYC") or not 0 <= buffer < 1:
         raise ValueError("Expected BUIDL, USYC or USDT and a buffer in [0, 1)")
+    if cash_rule not in (None, "horizon95", "weekend10", "fixed2_settled"):
+        raise ValueError("Expected cash_rule horizon95, weekend10, fixed2_settled or None")
+    nav_buffer = buffer if cash_rule is None else 0.0
+    if cash_rule == "fixed2_settled":
+        nav_buffer = 0.02
     start, end = pd.Timestamp(start), pd.Timestamp(end)
     if start.tzinfo is None or end.tzinfo is None or end < start:
         raise ValueError("Expected UTC-aware chronological window bounds")
     start, end = start.tz_convert("UTC"), end.tz_convert("UTC")
-    scale_daily, valid_daily = equity_session_crowding(end)
+    if not only_volonly:
+        scale_daily, valid_daily = equity_session_crowding(end)
     routes = {"BUIDL": "BUIDL_eth", "USYC": "USYC_bsc"}
     def annual_yield(t):
         if collateral == "USDT":
@@ -87,11 +106,17 @@ def run_equity(
         # bar OPEN (15:00 ET); its feature timestamp is one hour later.
         sigcol = symbol + "USDT"
         hours = pd.DatetimeIndex(df.time)
-        crowd = scale_daily[sigcol].reindex(hours, method="ffill").fillna(1.0).to_numpy()
-        available = valid_daily[sigcol].astype("boolean").reindex(hours, method="ffill").fillna(False).to_numpy(dtype=bool)
+        if not only_volonly:
+            crowd = scale_daily[sigcol].reindex(hours, method="ffill").fillna(1.0).to_numpy()
+            available = valid_daily[sigcol].astype("boolean").reindex(hours, method="ffill").fillna(False).to_numpy(dtype=bool)
         closes = (df.is_us_close & in_window).to_numpy()
+        rates = None
+        if cash_rule == "horizon95":
+            rates = horizon_risk_rates(hours, df.M_close)
+        elif cash_rule == "weekend10":
+            rates = weekend_cash_rates(df.time, df.is_us_close)
         runs = {}
-        for policy in POLICIES:
+        for policy in (("volonly",) if only_volonly else POLICIES):
             scale = None
             if policy == "crowding":
                 scale = crowd
@@ -105,8 +130,10 @@ def run_equity(
                 scale = np.ones(len(df))
                 scale[in_window] = hist.to_numpy()
             cfg = EquityCarryConfig(leverage=4.0, use_vol_cap=policy in ("volonly", "vol_matched"),
-                                    exchange_buffer_target=buffer, pretrade_sizing_reserve=pretrade_sizing_reserve)
-            summary, curve = simulate_equity_carry(df, cfg, start_ts=start, end_ts=end, exposure_scale=scale)
+                                    exchange_buffer_target=nav_buffer, pretrade_sizing_reserve=pretrade_sizing_reserve)
+            summary, curve = simulate_equity_carry(df, cfg, start_ts=start, end_ts=end, exposure_scale=scale,
+                                                 reserve_per_notional=rates,
+                                                 protect_nav_buffer_on_sale=cash_rule == "fixed2_settled")
             curve["mark_close"] = df.loc[in_window, "M_close"].to_numpy()
             curve["short_qty"] = curve["perp_qty"]
             curve["idle_bal"] = curve["idle_tt"]
@@ -119,8 +146,11 @@ def run_equity(
             audits.append({
                 "symbol": symbol, "policy": policy,
                 "close_sessions": int(closes.sum()),
-                "valid_feature_sessions": int((closes & available).sum()),
-                "triggered_sessions": int((closes & available & (crowd < 1.0)).sum()),
+                "valid_feature_sessions": None if only_volonly else int((closes & available).sum()),
+                "triggered_sessions": None if only_volonly else int((closes & available & (crowd < 1.0)).sum()),
+                "cash_rate_missing_sessions": int((closes & ~np.isfinite(rates)).sum()) if rates is not None else 0,
+                "mean_cash_target_to_nav": float((curve.cash_target / curve.nav).mean()),
+                "mean_unfilled_cash_target_to_nav": float(((curve.cash_target - curve.ex_cash).clip(lower=0) / curve.nav).mean()),
                 "plans": int(curve.planned_qty.notna().sum()),
                 "rejections": int(curve.order_rejected.sum()),
                 "max_fill_leverage": float(valid_fills.max()) if len(valid_fills) else None,
@@ -130,9 +160,10 @@ def run_equity(
             })
     return pd.concat(frames, ignore_index=True), {
         "collateral": collateral,
-        "buffer": buffer,
+        "buffer": nav_buffer,
+        "cash_rule": cash_rule,
         "pretrade_sizing_reserve": pretrade_sizing_reserve,
         "invested_symbols": list(invested),
-        "crowding_measurement_symbols": list(scale_daily.columns),
+        "crowding_measurement_symbols": [] if only_volonly else list(scale_daily.columns),
         "runs": audits,
     }

@@ -140,5 +140,21 @@
         "MSTR"
       ]
     }
+  },
+  "carry_liquidity_policy": {
+    "protocol_commit": "4d09807",
+    "post_run_diagnostic": "fixed2_settled",
+    "sha256": {
+      "carry_liquidity_policy/assets.csv": "6af9b9262c8b0ed1191644f03987bb5ee5187268ed8d4a0b079897cd8967cf97",
+      "carry_liquidity_policy/daily.csv": "76c25512d8731cc5b3d54e9677c37c0071971876e34d9a11c1f8eb0d9ed954f6",
+      "carry_liquidity_policy/events.csv": "0276efaa59e187211adcdeda863360e9c83f66fd7df6250669d42eaf90697772",
+      "carry_liquidity_policy/mark_archives.csv": "692906db3a7dcd1103d9eda4df1d15896d88ea82a9e972530c74fa8a9dcfdaed",
+      "carry_liquidity_policy/markets.csv": "f8ee434125ed875dec5df83bc65ea42d5bd3fb96a587ee50af3af8b53b0ea6fb",
+      "carry_liquidity_policy/peak.csv": "85db7c9b4d85e8cd90cf821277a848db8ffa94105989f9bf321504ddbf1ff347",
+      "carry_liquidity_policy/totals.csv": "5235e8c812e24cc4e56bba356e5991dc6523549327d3096723e685416cf09f14",
+      "carry_liquidity_coverage/crypto_mark_receipts.json": "8af05f566204b3afde85aaa2f635a8600229fa89fb2140c1263b7e2825799bab",
+      "carry_liquidity_coverage/decisions.csv": "21a90e77072a9aa0d9623b3d5956b59f7a82061081c9ad3148798e12f4f52f1b",
+      "carry_liquidity_coverage/summary.csv": "dd452e4a20d63dec095d76cadb8d65ef062f0d136b98658aaf027b074382733a"
+    }
   }
 }

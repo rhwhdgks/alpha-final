@@ -296,11 +296,16 @@ def simulate_equity_carry(
     start_ts: Optional[pd.Timestamp] = None,
     end_ts: Optional[pd.Timestamp] = None,
     exposure_scale: Optional[np.ndarray] = None,
+    reserve_per_notional: Optional[np.ndarray] = None,
+    protect_nav_buffer_on_sale: bool = False,
 ) -> Tuple[dict, pd.DataFrame]:
     """Run fragmented-venue US equity/ETF spot-perp carry simulation on UTC hourly panel.
 
     Computes causal trailing vol and funding signals on the FULL pre-window history before slicing
     to `[start_ts, end_ts]` so warm-up windows never suffer look-ahead or cold-start artifacts.
+    A reserve_per_notional value is known at the auction decision. Its cash target
+    uses the opening futures quote and the fixed submitted quantity. Slippage can
+    consume part of this reserve when clearing both legs at the close.
     """
     if not 0.0 <= cfg.pretrade_sizing_reserve < 1.0:
         raise ValueError("pretrade_sizing_reserve must lie in [0, 1)")
@@ -346,6 +351,15 @@ def simulate_equity_carry(
         if scale.shape != (len(work),) or not np.isfinite(scale).all() or np.any((scale <= 0) | (scale > 1)):
             raise ValueError("exposure_scale must be an aligned finite vector in (0, 1]")
         work["_scale"] = scale
+    if reserve_per_notional is None:
+        work["_reserve_rate"] = 0.0
+    else:
+        rates = np.asarray(reserve_per_notional, dtype=float)
+        if rates.shape != (len(work),) or np.isinf(rates).any() or (rates < 0).any():
+            raise ValueError("reserve_per_notional must contain one nonnegative rate or NaN per input bar")
+        if cfg.exchange_buffer_target != 0 or cfg.dyn_weekend_buffer is not None:
+            raise ValueError("Choose either a NAV buffer or a reserve per short notional")
+        work["_reserve_rate"] = rates
     work["_prior_spot"] = work["S_mtm"].shift(1)
     if start_ts is not None:
         work = work[work["time"] >= pd.Timestamp(start_ts)]
@@ -368,6 +382,7 @@ def simulate_equity_carry(
     S_obs = work["S_close_obs"].to_numpy(dtype=float)
     M_close = work["M_close"].to_numpy(dtype=float)
     scales = work["_scale"].to_numpy(dtype=float)
+    reserve_rates = work["_reserve_rate"].to_numpy(dtype=float)
     is_us_close = work["is_us_close"].to_numpy(dtype=bool)
     div_arr = work["dividend"].to_numpy(dtype=float)
     fr_arr = work["fr"].to_numpy(dtype=float)
@@ -468,6 +483,10 @@ def simulate_equity_carry(
     accrual_margin_balance = np.zeros(n)
     margin_shortfall = np.zeros(n)
     planned_quantity = np.full(n, np.nan)
+    planned_cash_target = np.full(n, np.nan)
+    cash_targets = np.zeros(n)
+    held_cash_target = 0.0
+    held_reserve_rate = 0.0
     fill_leverage = np.full(n, np.nan)
     rejected = np.zeros(n, dtype=bool)
     order_cash_shortfall = np.zeros(n)
@@ -665,11 +684,6 @@ def simulate_equity_carry(
                             n_rebal_delays += 1
                             in_rebal_delay = True
 
-        if active and has_fund[t]:
-            for offset, rate, event_mark in funding_events[t]:
-                if offset > 0 and active:
-                    settle_funding(t, rate, event_mark)
-
         # Submit the two-leg quantity using only the opening futures quote, prior
         # observed spot and available balances. The model uses an all-or-none paired
         # close fill subject to funded settlement. Actual cross-venue leg risk is
@@ -681,6 +695,7 @@ def simulate_equity_carry(
             enter_now = cfg.always_on or sig_fr[t] > cfg.enter_ann_fr
             if exit_now:
                 planned_quantity[t] = 0.0
+                planned_cash_target[t] = 0.0
             elif allowed and (active or enter_now) and np.isfinite(last_s) and last_s > 0 and np.isfinite(m_o) and m_o > 0:
                 old_equity = margin_principal + perp_cash + perp_qty * (f_entry - f_o)
                 cash = idle_tt + exchange_cash
@@ -688,18 +703,35 @@ def simulate_equity_carry(
                 deploy = capital * (1.0 - b_t) * (1.0 - cfg.pretrade_sizing_reserve) * scales[t]
                 # At execution price f_o the deposit funds a mark-based leverage cap.
                 margin_unit = max(0.0, m_o / lev_t + m_o - f_o)
-                unit = last_s + margin_unit
+                rate = reserve_rates[t]
+                # Missing history permits reductions of an existing short while
+                # retaining the last accepted reserve rate on the retained units.
+                reserve_unit = (rate if np.isfinite(rate) else held_reserve_rate) * f_o
+                cash_unit = margin_unit + reserve_unit
+                unit = last_s + cash_unit
                 fee_unit = cfg.spot_fee * last_s + cfg.perp_fee * f_o
                 if deploy >= unit * perp_qty:
                     q = (deploy + fee_unit * perp_qty) / (unit + fee_unit)
                 else:
                     q = (deploy - fee_unit * perp_qty) / (unit - fee_unit)
-                    if cfg.t_plus_1_settlement and margin_unit > cfg.perp_fee * f_o:
-                        # Reducing both legs. Spot sale proceeds cannot fund today's margin.
-                        q = min(q, (cash + old_equity - cfg.perp_fee * f_o * perp_qty)
-                                   / (margin_unit - cfg.perp_fee * f_o))
+                    if cfg.t_plus_1_settlement and cash_unit > cfg.perp_fee * f_o:
+                        # T+1 spot proceeds cannot fund today's margin or cash reserve.
+                        available = cash + old_equity - cfg.perp_fee * f_o * perp_qty
+                        if protect_nav_buffer_on_sale:
+                            available -= b_t * capital
+                        q = min(q, available / (cash_unit - cfg.perp_fee * f_o))
+                if not np.isfinite(rate):
+                    q = min(q, perp_qty)
                 if q > 0:
                     planned_quantity[t] = q
+                    planned_cash_target[t] = reserve_unit * q
+
+        # Post-open settlements can change affordability at the auction; the
+        # submitted opening quantity cannot depend on them.
+        if active and has_fund[t]:
+            for offset, rate, event_mark in funding_events[t]:
+                if offset > 0 and active:
+                    settle_funding(t, rate, event_mark)
 
         # Accrue the elapsed hour on funds held after open events, before the auction.
         accrual_idle_balance[t] = idle_tt
@@ -780,8 +812,11 @@ def simulate_equity_carry(
                         _deposit_spot_proceeds(pending_sale, t)
                     # Ring-fence target buffer from settled cash after clearing.
                     capital = total_liquid + new_margin + q * s_obs + pending_sale
+                    held_cash_target = b_t * capital + planned_cash_target[t]
+                    if np.isfinite(reserve_rates[t]):
+                        held_reserve_rate = reserve_rates[t]
                     if fed_open[t]:
-                        exchange_cash = min(total_liquid, b_t * capital)
+                        exchange_cash = min(total_liquid, held_cash_target)
                         idle_tt = total_liquid - exchange_cash
                     else:
                         exchange_cash = total_liquid
@@ -830,6 +865,10 @@ def simulate_equity_carry(
             deployed_arr[t] = 0.0
 
         nav_t = max(nav_t + broker_cash, 0.0)
+        if not active:
+            held_cash_target = b_t * nav_t
+            held_reserve_rate = 0.0
+        cash_targets[t] = held_cash_target
         spot_value[t] = spot_qty * last_s if spot_qty > 0.0 else 0.0
         perp_notional[t] = perp_qty * last_f if active else 0.0
         perp_quantity[t] = perp_qty
@@ -905,6 +944,11 @@ def simulate_equity_carry(
         "shortfall": margin_shortfall,
         "shortfall_amount": margin_shortfall * np.r_[initial_wealth, nav_arr[:-1]],
         "planned_qty": planned_quantity,
+        "reserve_rate_at_decision": np.where(is_us_close, reserve_rates, np.nan),
+        # Per-notional component submitted with this auction order, including rejected orders.
+        "planned_cash_target": planned_cash_target,
+        # Last accepted target while held; flat accounts have only their NAV-based buffer target.
+        "cash_target": cash_targets,
         "order_rejected": rejected,
         "order_cash_shortfall": order_cash_shortfall,
         "fill_effective_leverage": fill_leverage,
