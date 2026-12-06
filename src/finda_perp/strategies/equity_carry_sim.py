@@ -472,6 +472,17 @@ def simulate_equity_carry(
     rejected = np.zeros(n, dtype=bool)
     order_cash_shortfall = np.zeros(n)
     broker_balance = np.zeros(n)
+    cumulative_funding = np.empty(n)
+    cumulative_dividends = np.empty(n)
+    cumulative_fees = np.empty(n)
+    liquidation_marks = np.full(n, np.nan)
+    liquidation_barriers = np.full(n, np.nan)
+    liquidation_gaps = np.full(n, np.nan)
+    liquidation_cause = np.full(n, np.nan, dtype=object)
+    liquidation_ex_cash = np.full(n, np.nan)
+    liquidation_idle = np.full(n, np.nan)
+    liquidation_broker = np.full(n, np.nan)
+    liquidation_unsettled = np.full(n, np.nan)
     prev_nav = float(initial_wealth)
     current_lev = float(cfg.leverage)
     # Strictly causal initial spot reference (prior observed close; never peeks ahead!)
@@ -493,11 +504,24 @@ def simulate_equity_carry(
     def _liquidate_short(
         bar_idx: int,
         bar_ns: int,
-        is_intrabar: bool,
-        barrier_p: Optional[float] = None,
+        cause: str,
+        trigger_mark: float,
     ) -> None:
         nonlocal margin_principal, perp_cash, perp_qty, active, in_rebal_delay
         nonlocal n_liquidations, cooldown_until_ns, spot_qty, pending_spot_unwind, unwind_earliest_ns, tot_fees
+        # Snapshot the isolated short before it is cleared or the hedge is unwound.
+        # The trigger uses <=, so survival at this mark requires strictly more than this gap.
+        equity_at_mark = margin_principal + perp_cash + perp_qty * (f_entry - trigger_mark)
+        barrier_p = (margin_principal + perp_cash + perp_qty * f_entry) / (perp_qty * (1.0 + cfg.mmr))
+        liquidation_marks[bar_idx] = trigger_mark
+        liquidation_barriers[bar_idx] = barrier_p
+        liquidation_gaps[bar_idx] = cfg.mmr * perp_qty * trigger_mark - equity_at_mark
+        liquidation_cause[bar_idx] = cause
+        liquidation_ex_cash[bar_idx] = exchange_cash
+        liquidation_idle[bar_idx] = idle_tt
+        liquidation_broker[bar_idx] = broker_cash
+        liquidation_unsettled[bar_idx] = sum(amt for _, amt in unsettled_spot_queue)
+        is_intrabar = cause == "mark_high"
         margin_principal = 0.0
         perp_cash = 0.0
         perp_qty = 0.0
@@ -507,7 +531,7 @@ def simulate_equity_carry(
         liq_arr[bar_idx] = True
         cooldown_until_ns = bar_ns + int((cfg.cooldown_hours + 1.0) * hour_ns)
         if cfg.spot_unwind_mode == "barrier_synced" and spot_qty > 0.0 and np.isfinite(last_s) and last_s > 0.0:
-            if is_intrabar and barrier_p is not None and np.isfinite(F_open[bar_idx]) and F_open[bar_idx] > 0.0:
+            if is_intrabar and np.isfinite(F_open[bar_idx]) and F_open[bar_idx] > 0.0:
                 s_est = last_s * (barrier_p / F_open[bar_idx])
             else:
                 s_est = last_s  # Strictly prior observed US close (never future 16:00 close!)
@@ -546,7 +570,7 @@ def simulate_equity_carry(
         perp_cash += cash
         tot_funding += cash
         if margin_principal + perp_cash + perp_qty * (f_entry - mark) <= cfg.mmr * perp_qty * mark:
-            _liquidate_short(idx, int(ts_ns[idx]), is_intrabar=False)
+            _liquidate_short(idx, int(ts_ns[idx]), "funding", mark)
 
     for t in range(n):
         cur_ns = int(ts_ns[t])
@@ -589,7 +613,7 @@ def simulate_equity_carry(
         if active and np.isfinite(m_o) and m_o > 0.0:
             eff_pre = margin_principal + perp_cash + perp_qty * (f_entry - m_o)
             if eff_pre <= cfg.mmr * perp_qty * m_o:
-                _liquidate_short(t, cur_ns, is_intrabar=False)
+                _liquidate_short(t, cur_ns, "mark_open", m_o)
 
         # Cash flows timestamped strictly after open follow the scheduled opening
         # top-up. In the archive these are within 1.002 s of the boundary. No
@@ -691,8 +715,7 @@ def simulate_equity_carry(
         if active and np.isfinite(m_h) and m_h > 0.0:
             eff_worst = margin_principal + perp_cash + perp_qty * (f_entry - m_h)
             if eff_worst <= cfg.mmr * perp_qty * m_h:
-                barrier_p = (margin_principal + perp_cash + perp_qty * f_entry) / (perp_qty * (1.0 + cfg.mmr))
-                _liquidate_short(t, cur_ns, is_intrabar=True, barrier_p=barrier_p)
+                _liquidate_short(t, cur_ns, "mark_high", m_h)
 
         # =====================================================================
         # PHASE C: BAR CLOSE (`t_close`, 16:00 ET on regular US close bars)
@@ -812,6 +835,9 @@ def simulate_equity_carry(
         perp_quantity[t] = perp_qty
         margin_balance[t] = margin_principal
         broker_balance[t] = broker_cash
+        cumulative_funding[t] = tot_funding
+        cumulative_dividends[t] = tot_dividends
+        cumulative_fees[t] = tot_fees
         nav_arr[t] = nav_t
         active_arr[t] = active
         pending_unwind_arr[t] = pending_spot_unwind
@@ -837,6 +863,7 @@ def simulate_equity_carry(
         if n >= 2 and nav_arr[-2] > 1e-12:
             ret_arr[-1] = nav_arr[-1] / nav_arr[-2] - 1.0
 
+    cumulative_fees[-1] = tot_fees
     out_df = pd.DataFrame({
         "time": times,
         "nav": nav_arr,
@@ -845,6 +872,20 @@ def simulate_equity_carry(
         "active": active_arr,
         "pending_unwind": pending_unwind_arr,
         "liquidated": liq_arr,
+        "liquidation_trigger_mark": liquidation_marks,
+        "liquidation_barrier_mark": liquidation_barriers,
+        "liquidation_extra_margin": liquidation_gaps,
+        "liquidation_cause": liquidation_cause,
+        "liquidation_exchange_cash": liquidation_ex_cash,
+        "liquidation_idle_tt": liquidation_idle,
+        "liquidation_broker_cash": liquidation_broker,
+        "liquidation_unsettled_spot_cash": liquidation_unsettled,
+        # Unpledged book value; the venue can use the external balances only after transfer.
+        "liquidation_free_cash": liquidation_ex_cash + liquidation_idle + liquidation_broker,
+        "liquidation_fedwire_open": pd.array(np.where(liq_arr, fed_open, np.nan), dtype="boolean"),
+        "cum_funding_pnl": cumulative_funding,
+        "cum_dividends": cumulative_dividends,
+        "cum_fees": cumulative_fees,
         "is_us_close": is_us_close,
         "idle_tt": idle_tt_arr,
         "ex_cash": ex_cash_arr,

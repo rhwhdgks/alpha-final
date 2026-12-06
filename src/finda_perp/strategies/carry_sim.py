@@ -539,6 +539,8 @@ def simulate_carry_p0_fixed(
     tot_liq_loss = 0.0
 
     nav_arr = np.empty(n, dtype=float)
+    cum_funding_pnl = np.empty(n, dtype=float)
+    cum_fees = np.empty(n, dtype=float)
     active_arr = np.zeros(n, dtype=bool)
     pending_unwind_arr = np.zeros(n, dtype=bool)
     liq_arr = np.zeros(n, dtype=bool)
@@ -940,6 +942,8 @@ def simulate_carry_p0_fixed(
             nav_t = idle_cash + exchange_cash
         nav_t = max(nav_t, 0.0)
         nav_arr[t] = nav_t
+        cum_funding_pnl[t] = tot_funding
+        cum_fees[t] = tot_fees
         active_arr[t] = active
         pending_unwind_arr[t] = pending_spot_unwind
         target_lev_arr[t] = current_target_lev if active else np.nan
@@ -974,6 +978,7 @@ def simulate_carry_p0_fixed(
         prev_before_last = nav_arr[-2] if n >= 2 else initial_wealth
         ret_arr[-1] = (nav_arr[-1] / prev_before_last - 1.0) if prev_before_last > 1e-12 else 0.0
 
+    cum_fees[-1] = tot_fees  # Includes any fee charged on the terminal valuation.
     elapsed_hours = max((ts_ns[-1] - ts_ns[0]) / hour_ns + 1.0, 1.0)
     years = elapsed_hours / HOURS_PER_YEAR
     final_nav = float(nav_arr[-1])
@@ -998,6 +1003,8 @@ def simulate_carry_p0_fixed(
         "ex_cash_bal": ex_cash_bal_arr,
         "margin_bal": margin_bal_arr,
         "idle_yield": idle_yield_arr,
+        "cum_funding_pnl": cum_funding_pnl,
+        "cum_fees": cum_fees,
         "shortfall": unfilled_margin_arr,
         "shortfall_amount": unfilled_amount_arr,
         "idle_accrual_base": idle_bal_arr,

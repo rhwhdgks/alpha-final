@@ -63,5 +63,22 @@
         "daily.csv": "a5c3ebd396a00c3413b5440af09cf173c82c3fc2792a14407fb8fc5924b65320"
       }
     }
+  },
+  "carry_buffer_attribution": {
+    "module": "finda_perp.experiments.carry_buffer_attribution",
+    "policy": "volonly",
+    "collateral": "BUIDL",
+    "buffer_targets": [
+      0,
+      0.02,
+      0.05
+    ],
+    "csv_sha256": {
+      "assets.csv": "411a22cf672f6083835c8de6e517cb2d2f49bb8630918d088c0b6b5f5c1a925b",
+      "daily.csv": "6e069dd6bcdf8eb6219142e9b8a8b7c48be4c2cded040d6ed62f0b1965da501c",
+      "events.csv": "92940d8ae1dc88391dfff3c5390a7b885d40acbf2d445b5d7cf34894efaed341",
+      "peak.csv": "799a386d9e271835bb75e397ac77f91ee73740923b02925e1577579a770f57c2",
+      "totals.csv": "8b982723a0a5076861c9627ad3c0e181d588f26478b14998a52e9efdb76e4558"
+    }
   }
 }

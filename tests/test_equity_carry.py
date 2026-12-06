@@ -70,6 +70,7 @@ def test_closing_bar_intrabar_m_high_precedes_close_execution():
     s_a, out_a = simulate_equity_carry(df_a, cfg)
     assert s_a["Liquidations"] == 0
     assert bool(out_a.loc[us_idx[0], "active"])
+    assert out_a.filter(like="liquidation_").isna().all().all()
 
     # Case B: Existing short entering bar us_idx[1] IS liquidated by 15:00-16:00 M_high BEFORE a 16:00 ET want_out exit!
     df_b = _make_equity_hourly_df(n=96, price=100.0, fr_8h=0.0002, rwa_ann=0.0)
@@ -85,6 +86,12 @@ def test_closing_bar_intrabar_m_high_precedes_close_execution():
     s_b, out_b = simulate_equity_carry(df_b, cfg_b)
     assert s_b["Liquidations"] == 1
     assert bool(out_b.loc[us_idx_b[1], "liquidated"])
+    ev = out_b.loc[us_idx_b[1]]
+    assert ev.liquidation_cause == "mark_high"
+    assert ev.liquidation_trigger_mark == 140
+    q = out_b.loc[us_idx_b[1] - 1, "perp_qty"]
+    assert np.isclose(ev.liquidation_extra_margin,
+                      q * (1.0 + cfg.mmr) * (ev.liquidation_trigger_mark - ev.liquidation_barrier_mark))
     # Intrabar 15:00-16:00 liquidation conservatively waits until next US close (us_idx_b[2]) to unwind spot
     assert bool(out_b.loc[us_idx_b[1], "pending_unwind"])
     assert not bool(out_b.loc[us_idx_b[2], "pending_unwind"])
@@ -100,6 +107,7 @@ def test_open_gap_liquidation_on_us_close_day_unwinds_same_day_close():
     s, out = simulate_equity_carry(df, cfg)
     assert s["Liquidations"] == 1
     assert bool(out.loc[us_idx[1], "liquidated"])
+    assert out.loc[us_idx[1], "liquidation_cause"] == "mark_open"
     assert not bool(out.loc[us_idx[1], "pending_unwind"])
     assert out.loc[us_idx[1], "deployed"] == 0.0
     # Proceeds sit in unsettled_cash under T+1 until us_idx[2]!
@@ -126,6 +134,7 @@ def test_t_plus_1_spot_settlement_and_dividend_receivable():
 
     # Dividend booked in div_receivable (not immediately spendable cash!)
     assert out_g.loc[us_idx[1], "div_receivable"] > 0.0
+    np.testing.assert_allclose(out_g.cum_dividends.iloc[us_idx[1]:], out_g.loc[us_idx[1], "div_receivable"])
     assert math.isclose(s_t["PnL_Dividends_pct"], s_g["PnL_Dividends_pct"] * 0.70, rel_tol=2e-2)
     assert s_g["FinalNAV"] > s_t["FinalNAV"]
     # Normal exit at us_idx[2] places spot proceeds in unsettled_cash until us_idx[3] (T+1), NOT idle_tt!
@@ -325,4 +334,19 @@ def test_subsecond_funding_is_applied_sequentially_at_each_event_mark():
     summary, curve = simulate_equity_carry(df, cfg)
     assert summary["Liquidations"] == 1
     assert bool(curve.loc[i, "liquidated"])
+    assert curve.loc[i, "liquidation_cause"] == "funding"
+    assert curve.loc[i, "liquidation_trigger_mark"] == 100.0
+    assert np.isclose(curve.loc[i, "cum_funding_pnl"] - curve.loc[i - 1, "cum_funding_pnl"],
+                      -25.0 * curve.loc[i - 1, "perp_qty"])
     assert summary["PnL_Funding_pct"] < 0
+
+
+def test_equity_cumulative_fees_include_terminal_closeout():
+    df = _make_equity_hourly_df(n=72, price=100, rwa_ann=0)
+    cfg = EquityCarryConfig(always_on=True, leverage=4.0, spot_fee=0.001, perp_fee=0.002)
+    summary, curve = simulate_equity_carry(df, cfg)
+    last = curve.iloc[-1]
+    assert last.active and not last.is_us_close
+    expected = 100 * last.perp_qty * (cfg.spot_fee + cfg.perp_fee)
+    assert np.isclose(last.cum_fees - curve.cum_fees.iloc[-2], expected)
+    assert summary["PnL_Fees_pct"] == round(100 * last.cum_fees, 2)

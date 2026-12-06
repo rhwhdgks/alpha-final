@@ -73,6 +73,18 @@ def test_hand_verified_entry_funding_and_exit():
     expected_final = 1000.0 + q * (101.0 - 100.0) + q * 100.0 * 0.001
     assert math.isclose(summary["FinalNAV"], expected_final, rel_tol=1e-4)
     assert math.isclose(summary["PnL_Funding_pct"], (q * 100.0 * 0.001) / 1000.0 * 100.0, abs_tol=1e-2)
+    np.testing.assert_allclose(curve.cum_funding_pnl, [0, 0, q * 0.1, q * 0.1])
+
+
+def test_crypto_cumulative_fees_include_terminal_close():
+    spot, perp = [100.0] * 4, [101.0] * 4
+    df = _make_hourly_df(spot, spot, perp, perp, rf=0.0)
+    spec = CollateralSpec(name="USDT", idle_yield_mode="zero", margin_yield_mode="zero", haircut=0.0)
+    _, curve = simulate_carry_p0_fixed(df, 2.0, spec, tier="low", rebal_hours=None)
+    qty = curve.short_qty.iloc[1]
+    assert qty > 0
+    fee = qty * (100 * 0.000225 + 101 * 0.000018)
+    np.testing.assert_allclose(curve.cum_fees, [0, fee, fee, 2 * fee])
 
 
 def test_mark_only_liquidation_ignores_trade_close_spike():
