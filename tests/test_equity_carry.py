@@ -250,3 +250,79 @@ def test_shared_pool_drift_fees_t_plus_1_transit_and_actual_ex_cash():
         + diag["AvgUnsettledTransit_pct"]
     )
     assert tot_alloc_pct <= 100.05
+
+
+def test_equity_paired_close_quantity_known_at_hour_open_and_rejected_if_unfunded():
+    df = _make_equity_hourly_df(rwa_ann=0.0)
+    i = df.index[df.is_us_close][0]
+    cfg = EquityCarryConfig(always_on=True, leverage=4.0, exchange_buffer_target=0.02,
+                            spot_fee=0.0, perp_fee=0.0)
+    _, base = simulate_equity_carry(df, cfg)
+    shock = df.copy()
+    shock.loc[i, ["S_close_obs", "S_mtm"]] = 150.0
+    _, unexpected = simulate_equity_carry(shock, cfg)
+    assert np.isclose(unexpected.loc[i, "planned_qty"], base.loc[i, "planned_qty"])
+    assert base.loc[i, "perp_qty"] == base.loc[i, "planned_qty"]
+    assert unexpected.loc[i, "order_rejected"]
+    assert unexpected.loc[i, "perp_qty"] == unexpected.loc[i, "spot_value"] == 0
+    assert np.isclose(unexpected.loc[i, "idle_tt"] + unexpected.loc[i, "ex_cash"], 1.0)
+
+
+def test_equity_reduction_respects_t_plus_1_and_actual_fill_leverage():
+    df = _make_equity_hourly_df(fr_8h=0.0, rwa_ann=0.0)
+    day1, day2 = df.index[df.is_us_close][:2]
+    df.loc[day2:, ["F_open", "F_close", "M_open", "M_high", "M_close"]] = 120.0
+    cfg = EquityCarryConfig(always_on=True, leverage=4.0, exchange_buffer_target=0.02,
+                            spot_fee=0.0, perp_fee=0.0)
+    _, out = simulate_equity_carry(df, cfg)
+    assert 0 < out.loc[day2, "perp_qty"] < out.loc[day1, "perp_qty"] / 2
+    assert out.loc[day2, "unsettled_cash"] > 0.5
+    assert np.isclose(out.loc[day2, "fill_effective_leverage"], 4.0)
+    assert np.all(out[["ex_cash", "idle_tt", "margin_bal"]].to_numpy() >= -1e-12)
+    assert np.isclose(out.loc[day2, "nav"], 1 - out.loc[day1, "perp_qty"] * 20)
+
+
+def test_equity_overlay_scales_both_legs_quantity():
+    df = _make_equity_hourly_df(fr_8h=0.0, rwa_ann=0.0)
+    cfg = EquityCarryConfig(always_on=True, leverage=4.0, spot_fee=0.0, perp_fee=0.0)
+    _, full = simulate_equity_carry(df, cfg)
+    _, half = simulate_equity_carry(df, cfg, exposure_scale=np.full(len(df), 0.5))
+    t = df.index[df.is_us_close][0]
+    for col in ["perp_qty", "spot_value", "margin_bal"]:
+        assert np.isclose(half.loc[t, col], full.loc[t, col] / 2)
+    assert np.isclose(half.loc[t, "fill_effective_leverage"], 4.0)
+
+
+def test_us_spot_settlement_calendar_and_truncated_weekend():
+    from finda_perp.strategies.equity_carry_sim import next_equity_settlement_time
+    for trade, settle in [("2026-07-02", "2026-07-06"), ("2026-10-09", "2026-10-13"),
+                          ("2026-11-10", "2026-11-12")]:
+        sold = pd.Timestamp(trade + " 16:00", tz="America/New_York")
+        assert next_equity_settlement_time(sold) == pd.Timestamp(settle + " 15:00", tz="America/New_York")
+    # Enter Thursday, exit Friday. Ending the supplied data during Sunday's
+    # Fedwire opening must not turn a Monday receivable into settled cash.
+    df = _make_equity_hourly_df(n=112, fr_8h=0, rwa_ann=0, start="2026-05-14").drop(columns="fr_regular")
+    thu, fri = df.index[df.is_us_close][:2]
+    df.loc[:thu, "ann_fr_7d_lag"] = 0.1
+    df.loc[fri:, "ann_fr_7d_lag"] = -0.1
+    cfg = EquityCarryConfig(leverage=4.0, spot_fee=0, perp_fee=0)
+    _, full = simulate_equity_carry(df, cfg)
+    cut = pd.Timestamp("2026-05-18 02:00", tz="UTC")
+    _, short = simulate_equity_carry(df, cfg, end_ts=cut)
+    assert np.isclose(full.loc[full.time == cut, "unsettled_cash"].iloc[0], short.unsettled_cash.iloc[-1])
+    assert short.unsettled_cash.iloc[-1] > 0.7
+
+
+def test_subsecond_funding_is_applied_sequentially_at_each_event_mark():
+    df = _make_equity_hourly_df(fr_8h=0, rwa_ann=0)
+    i = df.index[df.is_us_close][0] + 5
+    df["funding_events"] = [()] * len(df)
+    # The first post-open debit liquidates the short. A subsequent credit in
+    # this same hour cannot revive the position, even though the net rate is 0.
+    df.at[i, "funding_events"] = ((1, -0.25, 100.0), (1001, 0.25, 100.0))
+    df.at[i, "has_funding"] = True
+    cfg = EquityCarryConfig(always_on=True, leverage=4.0, spot_fee=0, perp_fee=0)
+    summary, curve = simulate_equity_carry(df, cfg)
+    assert summary["Liquidations"] == 1
+    assert bool(curve.loc[i, "liquidated"])
+    assert summary["PnL_Funding_pct"] < 0

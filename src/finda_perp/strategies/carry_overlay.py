@@ -1,4 +1,5 @@
 """Carry overlay for a completed session. Callers assign its later decision/fill time."""
+
 import numpy as np
 import pandas as pd
 
@@ -16,7 +17,11 @@ def carry_crowding_scales(
     """
     if not premium.index.equals(oi_qty.index) or not premium.columns.equals(oi_qty.columns):
         raise ValueError("Premium and contract OI must share session and symbol axes")
-    if not premium.index.is_monotonic_increasing or not premium.index.is_unique or not premium.columns.is_unique:
+    if (
+        not premium.index.is_monotonic_increasing
+        or not premium.index.is_unique
+        or not premium.columns.is_unique
+    ):
         raise ValueError("Expected distinct symbols and distinct chronological sessions")
     delta = np.log(oi_qty.where((oi_qty > 0) & np.isfinite(oi_qty))).diff()
     both = np.isfinite(premium) & np.isfinite(delta)

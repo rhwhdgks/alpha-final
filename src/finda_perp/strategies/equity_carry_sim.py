@@ -2,7 +2,7 @@
 
 Models the institutional market structure of pairing a TradFi US equity/ETF spot account
 (regular US session execution at 16:00 ET close, SEC T+1 spot settlement, dividend receivable
-with optional withholding tax) with a 24/7 Binance TradFi equity perpetual short (exact
+with optional withholding tax) with a 24/7 Binance TradFi equity perpetual short (ordered
 event-by-event `fundingRate * markPrice` cash flows, explicit `rateType == "Regular"` carry
 signal, 1.0% equity MMR, isolated margin forfeiture, and off-hours/weekend EWMA mark risk).
 
@@ -10,14 +10,16 @@ Key structural invariants (zero look-ahead, strict cash conservation):
   - Exact intra-hour chronology on `15:00–16:00 ET` close bars:
       (1) Bar-open (`15:00 ET`) settlement maturities, open-gap mark check, funding settlement,
           and off-hours top-up check.
-      (2) Intrabar (`15:00–16:00 ET`) `M_high` liquidation check on EXISTING positions BEFORE
+      (2) Pre-size paired auction orders at hour open; settle post-open funding in timestamp order.
+          Intrabar (`15:00–16:00 ET`) `M_high` liquidation check on EXISTING positions BEFORE
           `16:00 ET` close execution (existing shorts never dodge intrabar liquidation via close
           rebalance/exit, and new `16:00 ET` entries are never tested against pre-entry highs).
       (3) Bar-close (`16:00 ET`) observation of `S_close_obs`, ex-date dividend receivable booking,
-          eligible post-liquidation spot unwind, and dollar-targeted close Entry/Exit/Rebalance.
+          eligible post-liquidation spot unwind, and settlement of pre-sized paired orders.
   - Explicit `T+1` spot settlement & dividend receivable ledger:
       - `idle_tt`: external tokenized treasury earning strictly D+1 lagged empirical RWA APY
         (frozen while Fedwire is closed).
+      - `broker_cash`: matured proceeds awaiting the modeled venue transfer window.
       - `exchange_cash`: settled on-exchange USDC earning 0%, available 24/7 for weekend perp top-ups.
       - `unsettled_spot_cash`: US spot sale proceeds earning 0% until maturing at next US business
         day (`T+1`), strictly unavailable for `idle_tt` yield or Binance transfers on Day `T`.
@@ -30,10 +32,14 @@ from __future__ import annotations
 import datetime
 import pathlib
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+from pandas.tseries.holiday import GoodFriday, USFederalHolidayCalendar
+
+from finda_perp.data_sources.binance_tradfi import NYSE_HOLIDAYS_2026
 
 from finda_perp.collateral.buffer import max_safe_leverage_short
 from finda_perp.evaluation import excess_sharpe
@@ -52,6 +58,32 @@ ALL_EQUITY_SYMBOLS = ETF_SYMBOLS + SINGLE_STOCK_SYMBOLS
 
 # Known US NYSE 13:00 ET early-close dates in 2026 (only used if 15:00 ET bar is genuinely absent)
 NYSE_EARLY_CLOSE_DATES_2026 = {"2026-11-27", "2026-12-24"}
+
+
+class _EquitySettlementCalendar(USFederalHolidayCalendar):
+    # 2026 regular-way CNS: includes the observed July 3 holiday, October 12
+    # and November 11. DTCC notices 24351-26 and 23036-25.
+    rules = [*USFederalHolidayCalendar.rules, GoodFriday]
+
+
+@lru_cache(maxsize=16)
+def _settlement_days(year: int) -> np.busdaycalendar:
+    holidays = _EquitySettlementCalendar().holidays(
+        f"{year}-01-01", f"{year + 1}-01-31"
+    ).to_numpy(dtype="datetime64[D]")
+    return np.busdaycalendar(holidays=holidays)
+
+
+@lru_cache(maxsize=1024)
+def _settlement_on_next_business_date(trade_date: datetime.date) -> pd.Timestamp:
+    day = np.busday_offset(np.datetime64(trade_date), 1, roll="backward",
+                           busdaycal=_settlement_days(trade_date.year))
+    return pd.Timestamp(f"{day} 15:00", tz="America/New_York").tz_convert("UTC")
+
+
+def next_equity_settlement_time(trade_ts: pd.Timestamp) -> pd.Timestamp:
+    """Credit regular-way sale proceeds at modeled 15:00 ET on the next settlement date."""
+    return _settlement_on_next_business_date(pd.Timestamp(trade_ts).tz_convert("America/New_York").date())
 
 
 @dataclass(frozen=True)
@@ -79,6 +111,7 @@ class EquityCarryConfig:
     div_pay_delay_days: int = 15       # Dividend receivable matures to cash 15 calendar days after ex-date
     cooldown_hours: float = 24.0
     spot_unwind_mode: str = "next_us_close"  # "next_us_close" (strict) or "barrier_synced" (sensitivity)
+    pretrade_sizing_reserve: float = 0.0  # Fraction of otherwise deployed capital held back at decision
 
 
 def load_equity_carry_panel(
@@ -154,6 +187,13 @@ def load_equity_carry_panel(
                 n_fund_events=("fundingRate", "size"),
             )
         )
+    # Preserve order and actual funding mark within each hour. Regular/Special
+    # records that share an hour can arrive at distinct millisecond timestamps.
+    events = {}
+    for row in fr.itertuples(index=False):
+        events.setdefault(row.time, []).append(
+            (int(row.fundingTime) % 3_600_000, float(row.fundingRate), float(row.markPrice)))
+    df["funding_events"] = [tuple(events.get(t, ())) for t in df.time]
     fr_agg["time"] = fr_agg["time"].astype("datetime64[ns, UTC]")
     df = df.merge(fr_agg, on="time", how="left")
     df["fr"] = df["fr"].fillna(0.0)
@@ -255,12 +295,15 @@ def simulate_equity_carry(
     initial_wealth: float = 1.0,
     start_ts: Optional[pd.Timestamp] = None,
     end_ts: Optional[pd.Timestamp] = None,
+    exposure_scale: Optional[np.ndarray] = None,
 ) -> Tuple[dict, pd.DataFrame]:
     """Run fragmented-venue US equity/ETF spot-perp carry simulation on UTC hourly panel.
 
     Computes causal trailing vol and funding signals on the FULL pre-window history before slicing
     to `[start_ts, end_ts]` so warm-up windows never suffer look-ahead or cold-start artifacts.
     """
+    if not 0.0 <= cfg.pretrade_sizing_reserve < 1.0:
+        raise ValueError("pretrade_sizing_reserve must lie in [0, 1)")
     work = df.copy()
     work["time"] = pd.to_datetime(work["time"], utc=True).astype("datetime64[ns, UTC]")
     if not work["time"].is_monotonic_increasing or work["time"].duplicated().any():
@@ -295,6 +338,15 @@ def simulate_equity_carry(
     else:
         work["_idle_ann"] = work["rwa_ann"].to_numpy(dtype=float)
 
+    # A multiplier supplied for a bar must already be available at that bar's OPEN.
+    if exposure_scale is None:
+        work["_scale"] = 1.0
+    else:
+        scale = np.asarray(exposure_scale, dtype=float)
+        if scale.shape != (len(work),) or not np.isfinite(scale).all() or np.any((scale <= 0) | (scale > 1)):
+            raise ValueError("exposure_scale must be an aligned finite vector in (0, 1]")
+        work["_scale"] = scale
+    work["_prior_spot"] = work["S_mtm"].shift(1)
     if start_ts is not None:
         work = work[work["time"] >= pd.Timestamp(start_ts)]
     if end_ts is not None:
@@ -314,7 +366,8 @@ def simulate_equity_carry(
     M_open = work["M_open"].to_numpy(dtype=float)
     M_high = work["M_high"].to_numpy(dtype=float)
     S_obs = work["S_close_obs"].to_numpy(dtype=float)
-    S_mtm_col = work["S_mtm"].to_numpy(dtype=float)
+    M_close = work["M_close"].to_numpy(dtype=float)
+    scales = work["_scale"].to_numpy(dtype=float)
     is_us_close = work["is_us_close"].to_numpy(dtype=bool)
     div_arr = work["dividend"].to_numpy(dtype=float)
     fr_arr = work["fr"].to_numpy(dtype=float)
@@ -329,6 +382,10 @@ def simulate_equity_carry(
 
     # Precompute next US business day settlement timestamp (strictly calendar-deterministic T+1!)
     us_close_indices = np.where(is_us_close)[0]
+    trade_dates = times.dt.tz_convert("America/New_York").dt.date
+    settlement_ns = trade_dates.map({
+        d: _settlement_on_next_business_date(d).value for d in trade_dates.unique()
+    }).to_numpy(dtype=np.int64)
     next_us_close_ns = np.full(n, ts_ns[-1] + day_ns, dtype=np.int64)
     for k_idx in range(len(us_close_indices)):
         i_cur = int(us_close_indices[k_idx])
@@ -336,7 +393,12 @@ def simulate_equity_carry(
             i_nxt = int(us_close_indices[k_idx + 1])
             next_us_close_ns[i_cur] = int(ts_ns[i_nxt])
         else:
-            next_us_close_ns[i_cur] = int(ts_ns[i_cur]) + day_ns
+            # The post-sample NYSE date is used only by the optional pre-holiday buffer.
+            next_date = np.busday_offset(np.datetime64(trade_dates.iloc[i_cur]), 1,
+                                         holidays=np.array(sorted(NYSE_HOLIDAYS_2026), dtype="datetime64[D]"),
+                                         roll="backward")
+            hour = 12 if str(next_date) in NYSE_EARLY_CLOSE_DATES_2026 else 15
+            next_us_close_ns[i_cur] = pd.Timestamp(f"{next_date} {hour}:00", tz="America/New_York").value
 
     fed_open = build_fedwire_hourly_mask(times) if cfg.fedwire_delay else np.ones(n, dtype=bool)
     if cfg.dyn_weekend_buffer is not None:
@@ -360,6 +422,7 @@ def simulate_equity_carry(
     idle_tt = float(initial_wealth) - exchange_cash
     unsettled_spot_queue: List[Tuple[int, float]] = []
     div_receivable_queue: List[Tuple[int, float]] = []
+    broker_cash = 0.0
     spot_qty = 0.0
     perp_qty = 0.0
     margin_principal = 0.0
@@ -396,10 +459,25 @@ def simulate_equity_carry(
     weekend_buf_need_arr = np.zeros(n, dtype=float)  # Strictly Fedwire-closed weekend/holiday shortfall
     target_lev_arr = np.full(n, np.nan, dtype=float)
 
+    spot_value = np.zeros(n)
+    perp_notional = np.zeros(n)
+    perp_quantity = np.zeros(n)
+    margin_balance = np.zeros(n)
+    idle_accrual = np.zeros(n)
+    accrual_idle_balance = np.zeros(n)
+    accrual_margin_balance = np.zeros(n)
+    margin_shortfall = np.zeros(n)
+    planned_quantity = np.full(n, np.nan)
+    fill_leverage = np.full(n, np.nan)
+    rejected = np.zeros(n, dtype=bool)
+    order_cash_shortfall = np.zeros(n)
+    broker_balance = np.zeros(n)
     prev_nav = float(initial_wealth)
     current_lev = float(cfg.leverage)
     # Strictly causal initial spot reference (prior observed close; never peeks ahead!)
-    last_s = float(S_mtm_col[0]) if np.isfinite(S_mtm_col[0]) else float(F_open[0])
+    last_s = float(work["_prior_spot"].iloc[0])
+    if not np.isfinite(last_s):
+        last_s = float(F_open[0])
     last_f = float(F_open[0]) if np.isfinite(F_open[0]) else float(F_close[0])
     last_rebal_ns = -1
 
@@ -408,7 +486,7 @@ def simulate_equity_carry(
         if amount <= 0.0:
             return
         if cfg.t_plus_1_settlement:
-            unsettled_spot_queue.append((int(next_us_close_ns[cur_idx]), amount))
+            unsettled_spot_queue.append((int(settlement_ns[cur_idx]), amount))
         else:
             exchange_cash += amount
 
@@ -448,6 +526,28 @@ def simulate_equity_carry(
             # strictly wait until next US regular close (`bar_ns + 2h`).
             unwind_earliest_ns = (bar_ns + 2 * hour_ns) if (is_intrabar and is_us_close[bar_idx]) else bar_ns
 
+    if "funding_events" in work:
+        funding_events = work["funding_events"].tolist()
+    else:
+        # Legacy/synthetic panels can supply a single aggregate cash amount at open.
+        funding_events = []
+        for t in range(n):
+            mark = f_mark[t] if np.isfinite(f_mark[t]) and f_mark[t] > 0 else M_open[t]
+            rate = fr_arr[t]
+            if has_fr_usd and np.isfinite(mark) and mark > 0 and np.isfinite(fr_usd_arr[t]) and (fr_usd_arr[t] != 0 or rate == 0):
+                rate = fr_usd_arr[t] / mark
+            funding_events.append(((0, rate, mark),) if has_fund[t] else ())
+
+    def settle_funding(idx: int, rate: float, mark: float) -> None:
+        nonlocal perp_cash, tot_funding
+        if not np.isfinite(mark) or mark <= 0:
+            raise ValueError(f"Missing event mark for held funding at {times.iloc[idx]}")
+        cash = perp_qty * mark * rate
+        perp_cash += cash
+        tot_funding += cash
+        if margin_principal + perp_cash + perp_qty * (f_entry - mark) <= cfg.mmr * perp_qty * mark:
+            _liquidate_short(idx, int(ts_ns[idx]), is_intrabar=False)
+
     for t in range(n):
         cur_ns = int(ts_ns[t])
         b_t = float(buf_sched[t])
@@ -466,7 +566,7 @@ def simulate_equity_carry(
             still_unsettled: List[Tuple[int, float]] = []
             for set_ns, amt in unsettled_spot_queue:
                 if set_ns <= cur_ns:
-                    exchange_cash += amt
+                    broker_cash += amt
                 else:
                     still_unsettled.append((set_ns, amt))
             unsettled_spot_queue = still_unsettled
@@ -475,10 +575,15 @@ def simulate_equity_carry(
             still_div: List[Tuple[int, float]] = []
             for pay_ns, amt in div_receivable_queue:
                 if pay_ns <= cur_ns:
-                    exchange_cash += amt
+                    broker_cash += amt
                 else:
                     still_div.append((pay_ns, amt))
             div_receivable_queue = still_div
+
+        # Broker-settled cash can cross venues only during the modeled transfer window.
+        if fed_open[t]:
+            exchange_cash += broker_cash
+            broker_cash = 0.0
 
         # A1. Open-gap mark liquidation check on EXISTING position (uses strictly prior `last_s`)
         if active and np.isfinite(m_o) and m_o > 0.0:
@@ -486,23 +591,13 @@ def simulate_equity_carry(
             if eff_pre <= cfg.mmr * perp_qty * m_o:
                 _liquidate_short(t, cur_ns, is_intrabar=False)
 
-        # A2. Funding settlement (occurs at bar open: 00:00 / 08:00 / 16:00 UTC) + post-funding liq check
+        # Cash flows timestamped strictly after open follow the scheduled opening
+        # top-up. In the archive these are within 1.002 s of the boundary. No
+        # subhour mark trajectory is available between those events.
         if active and has_fund[t]:
-            if has_fr_usd and np.isfinite(fr_usd_arr[t]) and (abs(fr_usd_arr[t]) > 0.0 or fr_arr[t] == 0.0):
-                f_cf = perp_qty * fr_usd_arr[t]
-                p_ref = f_mark[t] if (np.isfinite(f_mark[t]) and f_mark[t] > 0.0) else (m_o if (np.isfinite(m_o) and m_o > 0.0) else last_f)
-            else:
-                p_ref = (
-                    f_mark[t]
-                    if (np.isfinite(f_mark[t]) and f_mark[t] > 0.0)
-                    else (m_o if (np.isfinite(m_o) and m_o > 0.0) else last_f)
-                )
-                f_cf = perp_qty * p_ref * fr_arr[t]
-            perp_cash += f_cf
-            tot_funding += f_cf
-            p_chk = m_o if (np.isfinite(m_o) and m_o > 0.0) else p_ref
-            if margin_principal + perp_cash + perp_qty * (f_entry - p_chk) <= cfg.mmr * perp_qty * p_chk:
-                _liquidate_short(t, cur_ns, is_intrabar=False)
+            for offset, rate, event_mark in funding_events[t]:
+                if offset == 0 and active:
+                    settle_funding(t, rate, event_mark)
 
         # A3. Off-hours / Weekend 24h Perp Margin Top-Up Check (fragmented venue: ONLY settled cash!)
         p_topup = m_o if (np.isfinite(m_o) and m_o > 0.0) else f_o
@@ -520,6 +615,7 @@ def simulate_equity_carry(
                     idle_tt -= from_tt
                     rem -= from_tt
                     perp_cash += from_ex + from_tt
+                    margin_shortfall[t] = rem / max(prev_nav, 1e-12)
                     if rem <= 1e-12:
                         last_rebal_ns = cur_ns
                         in_rebal_delay = False
@@ -536,6 +632,7 @@ def simulate_equity_carry(
                         perp_cash += inject
                         n_buffer_rescues += 1
                         tot_buffer_injected += inject
+                    margin_shortfall[t] = (shortfall - inject) / max(prev_nav, 1e-12)
                     if inject >= shortfall - 1e-12:
                         last_rebal_ns = cur_ns
                         in_rebal_delay = False
@@ -543,6 +640,49 @@ def simulate_equity_carry(
                         if not in_rebal_delay:
                             n_rebal_delays += 1
                             in_rebal_delay = True
+
+        if active and has_fund[t]:
+            for offset, rate, event_mark in funding_events[t]:
+                if offset > 0 and active:
+                    settle_funding(t, rate, event_mark)
+
+        # Submit the two-leg quantity using only the opening futures quote, prior
+        # observed spot and available balances. The model uses an all-or-none paired
+        # close fill subject to funded settlement. Actual cross-venue leg risk is
+        # outside the hourly price data and can be evaluated separately.
+        lev_t = lev_sched[t - 1] if t else cfg.leverage
+        if is_us_close[t] and t > 0 and not pending_spot_unwind and np.isfinite(f_o) and f_o > 0:
+            allowed = fed_open[t] and cur_ns >= cooldown_until_ns
+            exit_now = active and not cfg.always_on and sig_fr[t] <= cfg.exit_ann_fr
+            enter_now = cfg.always_on or sig_fr[t] > cfg.enter_ann_fr
+            if exit_now:
+                planned_quantity[t] = 0.0
+            elif allowed and (active or enter_now) and np.isfinite(last_s) and last_s > 0 and np.isfinite(m_o) and m_o > 0:
+                old_equity = margin_principal + perp_cash + perp_qty * (f_entry - f_o)
+                cash = idle_tt + exchange_cash
+                capital = cash + old_equity + spot_qty * last_s
+                deploy = capital * (1.0 - b_t) * (1.0 - cfg.pretrade_sizing_reserve) * scales[t]
+                # At execution price f_o the deposit funds a mark-based leverage cap.
+                margin_unit = max(0.0, m_o / lev_t + m_o - f_o)
+                unit = last_s + margin_unit
+                fee_unit = cfg.spot_fee * last_s + cfg.perp_fee * f_o
+                if deploy >= unit * perp_qty:
+                    q = (deploy + fee_unit * perp_qty) / (unit + fee_unit)
+                else:
+                    q = (deploy - fee_unit * perp_qty) / (unit - fee_unit)
+                    if cfg.t_plus_1_settlement and margin_unit > cfg.perp_fee * f_o:
+                        # Reducing both legs. Spot sale proceeds cannot fund today's margin.
+                        q = min(q, (cash + old_equity - cfg.perp_fee * f_o * perp_qty)
+                                   / (margin_unit - cfg.perp_fee * f_o))
+                if q > 0:
+                    planned_quantity[t] = q
+
+        # Accrue the elapsed hour on funds held after open events, before the auction.
+        accrual_idle_balance[t] = idle_tt
+        accrual_margin_balance[t] = margin_principal
+        idle_accrual[t] = idle_tt * r_idle_ann[t] / HOURS_PER_YEAR
+        idle_tt += idle_accrual[t]
+        tot_idle_yield += idle_accrual[t]
 
         # =====================================================================
         # PHASE B: INTRABAR `(t_open, t_close)` MARK-ONLY LIQUIDATION CHECK
@@ -587,104 +727,60 @@ def simulate_equity_carry(
                 exchange_cash = b_t * tot_settled
                 idle_tt = tot_settled - exchange_cash
 
-            # C3. Regular 16:00 ET US Close Entry / Exit / Rebalance (dollar-targeted MOC/close)
-            if t > 0 and (not pending_spot_unwind) and (not unwound_spot_this_bar) and np.isfinite(f_c) and f_c > 0.0:
-                lev_t = float(lev_sched[t - 1])
-                f_sig = sig_fr[t]  # strictly lagged up to t-1!
-                want_in = True if cfg.always_on else (np.isfinite(f_sig) and f_sig > cfg.enter_ann_fr)
-                want_out = False if cfg.always_on else (np.isfinite(f_sig) and f_sig <= cfg.exit_ann_fr)
-
-                if active:
-                    eff_perp = margin_principal + perp_cash + perp_qty * (f_entry - f_c)
-                    if want_out:
-                        fee_s = cfg.spot_fee * s_obs * spot_qty
-                        fee_f = cfg.perp_fee * f_c * perp_qty
-                        _deposit_spot_proceeds(spot_qty * s_obs - fee_s, t)
-                        exchange_cash += max(0.0, eff_perp - fee_f)
-                        if fed_open[t]:
-                            tot_settled = idle_tt + exchange_cash
-                            exchange_cash = b_t * tot_settled
-                            idle_tt = tot_settled - exchange_cash
-                        tot_fees += fee_s + fee_f
-                        spot_qty = 0.0
-                        perp_qty = 0.0
-                        margin_principal = 0.0
-                        perp_cash = 0.0
-                        active = False
-                        in_rebal_delay = False
-                        n_exits += 1
-                    elif eff_perp > 0.0 and fed_open[t]:
-                        v_settled = idle_tt + exchange_cash + spot_qty * s_obs + eff_perp
-                        w_deploy = (1.0 - b_t) * v_settled
-                        a = s_obs + f_c / lev_t
-                        b_fee = cfg.spot_fee * s_obs + cfg.perp_fee * f_c
-                        q_old = perp_qty
-                        if w_deploy >= a * q_old:
-                            q_new = (w_deploy + b_fee * q_old) / (a + b_fee)
-                        else:
-                            q_new = max(0.0, (w_deploy - b_fee * q_old) / (a - b_fee)) if (a > b_fee) else 0.0
-                        if v_settled > 0.0 and q_new > 0.0:
-                            dq = abs(q_new - q_old)
-                            fee_s_d = cfg.spot_fee * s_obs * dq
-                            fee_f_d = cfg.perp_fee * f_c * dq
-                            fee = fee_s_d + fee_f_d
-                            m_target = q_new * f_c / lev_t
-                            spot_delta_cash = (q_old - q_new) * s_obs - fee_s_d
-                            perp_delta_cash = eff_perp - m_target - fee_f_d
-                            target_buf_amt = b_t * max(0.0, v_settled - fee)
-
-                            if cfg.t_plus_1_settlement and spot_delta_cash > 0.0:
-                                # Strict T+1: spot sale proceeds CANNOT wire to Binance or idle_tt on Day T!
-                                _deposit_spot_proceeds(spot_delta_cash, t)
-                                settled_avail = idle_tt + exchange_cash
-                                if perp_delta_cash < 0.0:
-                                    need_p = -perp_delta_cash
-                                    inject_p = min(settled_avail, need_p)
-                                    margin_principal = max(0.0, eff_perp - fee_f_d + inject_p)
-                                    settled_rem = max(0.0, settled_avail - inject_p)
-                                else:
-                                    margin_principal = m_target
-                                    settled_rem = settled_avail + perp_delta_cash
-                                exchange_cash = min(settled_rem, target_buf_amt)
-                                idle_tt = max(0.0, settled_rem - exchange_cash)
-                            else:
-                                settled_rem = max(0.0, idle_tt + exchange_cash + spot_delta_cash + perp_delta_cash)
-                                margin_principal = m_target
-                                exchange_cash = min(settled_rem, target_buf_amt)
-                                idle_tt = max(0.0, settled_rem - exchange_cash)
-
-                            tot_fees += fee
-                            spot_qty = q_new
-                            perp_qty = q_new
-                            f_entry = f_c
-                            perp_cash = 0.0
-                            current_lev = lev_t
-                            last_rebal_ns = cur_ns + hour_ns  # Exact 16:00 ET close clock!
-                            in_rebal_delay = False
-                            n_rebalances += 1
+            # Clear only the submitted quantity; a shortfall or a liquidation in
+            # the intervening hour cancels both legs. No close-price quantity resize.
+            q = planned_quantity[t]
+            tradable = np.isfinite(f_c) and f_c > 0 and np.isfinite(M_close[t]) and M_close[t] > 0
+            if np.isfinite(q) and tradable and not (pending_spot_unwind or unwound_spot_this_bar or liq_arr[t]):
+                dq = q - perp_qty
+                eff_perp = margin_principal + perp_cash + perp_qty * (f_entry - f_c)
+                fee_s = abs(dq) * s_obs * cfg.spot_fee
+                fee_f = abs(dq) * f_c * cfg.perp_fee
+                spot_flow = -dq * s_obs - fee_s
+                pending_sale = max(0.0, spot_flow) if cfg.t_plus_1_settlement else 0.0
+                new_margin = q * max(0.0, M_close[t] / lev_t + M_close[t] - f_c)
+                external_available = idle_tt if fed_open[t] else 0.0
+                settled = exchange_cash + external_available + eff_perp + spot_flow - pending_sale - fee_f - new_margin
+                if settled < -1e-12 * initial_wealth:
+                    rejected[t] = True
+                    order_cash_shortfall[t] = -settled / max(prev_nav, 1e-12)
+                    # Reject an unfunded order without opening new margin risk.
+                    # Existing held inventory may require additional margin itself.
+                    if active:
+                        current_eq = margin_principal + perp_cash + perp_qty * (f_entry - M_close[t])
+                        residual = perp_qty * M_close[t] / lev_t - current_eq - exchange_cash - external_available
+                        margin_shortfall[t] = max(margin_shortfall[t], residual / max(prev_nav, 1e-12))
                 else:
-                    tot_settled = idle_tt + exchange_cash
-                    if want_in and cur_ns >= cooldown_until_ns and tot_settled > 1e-9 and fed_open[t]:
-                        denom = s_obs + f_c / lev_t + cfg.spot_fee * s_obs + cfg.perp_fee * f_c
-                        w_deploy = (1.0 - b_t) * tot_settled
-                        q_new = w_deploy / denom
-                        fee = (cfg.spot_fee * s_obs + cfg.perp_fee * f_c) * q_new
-                        m_new = q_new * f_c / lev_t
-                        tot_fees += fee
-                        spot_qty = q_new
-                        perp_qty = q_new
-                        f_entry = f_c
-                        margin_principal = m_new
-                        perp_cash = 0.0
-                        leftover = max(0.0, tot_settled - fee - q_new * s_obs - m_new)
-                        target_buf_amt = b_t * max(0.0, tot_settled - fee)
-                        exchange_cash = min(leftover, target_buf_amt)
-                        idle_tt = max(0.0, leftover - exchange_cash)
-                        current_lev = lev_t
-                        active = True
-                        last_rebal_ns = cur_ns + hour_ns  # Exact 16:00 ET close clock!
-                        in_rebal_delay = False
-                        n_entries += 1
+                    was_active = active
+                    total_liquid = max(0.0, settled)
+                    if pending_sale:
+                        _deposit_spot_proceeds(pending_sale, t)
+                    # Ring-fence target buffer from settled cash after clearing.
+                    capital = total_liquid + new_margin + q * s_obs + pending_sale
+                    if fed_open[t]:
+                        exchange_cash = min(total_liquid, b_t * capital)
+                        idle_tt = total_liquid - exchange_cash
+                    else:
+                        exchange_cash = total_liquid
+                    margin_principal = new_margin
+                    perp_cash = 0.0
+                    spot_qty = perp_qty = q
+                    f_entry = f_c
+                    current_lev = float(lev_t)
+                    active = q > 0
+                    if active:
+                        effective = new_margin + q * (f_c - M_close[t])
+                        fill_leverage[t] = q * M_close[t] / effective
+                    last_rebal_ns = cur_ns + hour_ns
+                    in_rebal_delay = False
+                    n_entries += int(active and not was_active)
+                    n_rebalances += int(active and was_active)
+                    n_exits += int(not active and was_active)
+                    tot_fees += fee_s + fee_f
+            elif np.isfinite(q):
+                rejected[t] = True
+        elif is_us_close[t] and np.isfinite(planned_quantity[t]):
+            rejected[t] = True
         elif (not active) and (not pending_spot_unwind) and fed_open[t]:
             # Off-hours settled cash sweep when flat and Fedwire open
             tot_settled = idle_tt + exchange_cash
@@ -694,12 +790,6 @@ def simulate_equity_carry(
         # =====================================================================
         # PHASE D: HOURLY YIELD ACCRUAL & END-OF-BAR MTM NAV
         # =====================================================================
-        r_i_h = r_idle_ann[t] / HOURS_PER_YEAR
-        if idle_tt > 0.0 and r_i_h > 0.0:
-            iy = idle_tt * r_i_h
-            idle_tt += iy
-            tot_idle_yield += iy
-
         if np.isfinite(f_c) and f_c > 0.0:
             last_f = f_c
 
@@ -716,7 +806,12 @@ def simulate_equity_carry(
             nav_t = idle_tt + exchange_cash + unsettled_sum + div_rec_sum
             deployed_arr[t] = 0.0
 
-        nav_t = max(nav_t, 0.0)
+        nav_t = max(nav_t + broker_cash, 0.0)
+        spot_value[t] = spot_qty * last_s if spot_qty > 0.0 else 0.0
+        perp_notional[t] = perp_qty * last_f if active else 0.0
+        perp_quantity[t] = perp_qty
+        margin_balance[t] = margin_principal
+        broker_balance[t] = broker_cash
         nav_arr[t] = nav_t
         active_arr[t] = active
         pending_unwind_arr[t] = pending_spot_unwind
@@ -758,6 +853,21 @@ def simulate_equity_carry(
         "deployed": deployed_arr,
         "weekend_buf_need": weekend_buf_need_arr,
         "target_lev": target_lev_arr,
+        "short_to_nav": perp_notional / np.maximum(nav_arr, 1e-12),
+        "spot_value": spot_value,
+        "perp_notional": perp_notional,
+        "perp_qty": perp_quantity,
+        "margin_bal": margin_balance,
+        "idle_yield": idle_accrual,
+        "idle_accrual_base": accrual_idle_balance,
+        "margin_accrual_base": accrual_margin_balance,
+        "shortfall": margin_shortfall,
+        "shortfall_amount": margin_shortfall * np.r_[initial_wealth, nav_arr[:-1]],
+        "planned_qty": planned_quantity,
+        "order_rejected": rejected,
+        "order_cash_shortfall": order_cash_shortfall,
+        "fill_effective_leverage": fill_leverage,
+        "broker_cash": broker_balance,
     })
 
     # Exact multi-day compounded RF between consecutive US close timestamps

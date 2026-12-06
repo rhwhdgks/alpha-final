@@ -381,6 +381,7 @@ def simulate_carry_p0_fixed(
     allow_spot_proceeds_for_topup: bool = False,
     force_two_bucket: bool = False,
     spot_unwind_mode: str = "next_bar_open",
+    deployment_scale: Optional[np.ndarray] = None,
 ) -> Tuple[dict, pd.DataFrame]:
     """Run P0-fixed long-spot / short-perp hourly carry simulation.
 
@@ -421,6 +422,13 @@ def simulate_carry_p0_fixed(
         or exchange_buffer_schedule is not None
         or allow_spot_proceeds_for_topup
     )
+    scale_sched = None
+    if deployment_scale is not None:
+        scale_sched = np.asarray(deployment_scale, dtype=float)
+        if scale_sched.shape != (n,) or not np.all((scale_sched > 0.0) & (scale_sched <= 1.0)):
+            raise ValueError("deployment_scale must contain one scale in (0, 1] per decision bar")
+        if not use_two_bucket or allow_spot_proceeds_for_topup:
+            raise ValueError("deployment scaling requires separate external idle and exchange cash accounts")
 
     c_s, c_f = FEE_TIERS[tier]
     threshold = KAPPA_ANN * 2.0 * (c_s + c_f)
@@ -532,15 +540,20 @@ def simulate_carry_p0_fixed(
 
     nav_arr = np.empty(n, dtype=float)
     active_arr = np.zeros(n, dtype=bool)
+    pending_unwind_arr = np.zeros(n, dtype=bool)
     liq_arr = np.zeros(n, dtype=bool)
     ret_arr = np.zeros(n, dtype=float)
     idle_bal_arr = np.zeros(n, dtype=float)
     ex_cash_bal_arr = np.zeros(n, dtype=float)
     margin_bal_arr = np.zeros(n, dtype=float)
+    idle_yield_arr = np.zeros(n, dtype=float)
+    unfilled_margin_arr = np.zeros(n, dtype=float)
+    unfilled_amount_arr = np.zeros(n, dtype=float)
     buf_rescue_arr = np.zeros(n, dtype=bool)
     rebal_delay_start_arr = np.zeros(n, dtype=bool)
     target_lev_arr = np.full(n, float(leverage), dtype=float)
     short_to_nav_arr = np.zeros(n, dtype=float)
+    short_qty_arr = np.zeros(n, dtype=float)
     active_lev_sum = 0.0
     active_lev_count = 0
     current_target_lev = float(leverage)
@@ -688,6 +701,7 @@ def simulate_carry_p0_fixed(
         if t > 0 and prices_open_ok and not pending_spot_unwind:
             sig_rho = rho[t - 1]
             lev_t = float(lev_sched[t - 1]) if lev_sched is not None else float(leverage)
+            size_scale = float(scale_sched[t - 1]) if scale_sched is not None else 1.0
             buf_step_due = use_two_bucket and fedwire_sweep_open[t] and (abs(b_t - applied_buf_target) > 1e-9)
             if active:
                 if np.isfinite(sig_rho) and sig_rho <= 0.0:
@@ -730,6 +744,7 @@ def simulate_carry_p0_fixed(
                         if fedwire_rebal_available[t]:
                             # Fedwire OPEN: full rebalance reserving b_t * v_curr in exchange_cash
                             w_deploy = (1.0 - b_t) * v_curr if use_two_bucket else v_curr
+                            w_deploy *= size_scale
                             if w_deploy >= a * q_old:
                                 q_new = (w_deploy + b * q_old) / (a + b)
                             else:
@@ -793,6 +808,8 @@ def simulate_carry_p0_fixed(
                                         tot_buffer_injected += inject
                                         last_rebal_ns = cur_ns
                                     if inject < shortfall - 1e-12:
+                                        unfilled_amount_arr[t] = shortfall - inject
+                                        unfilled_margin_arr[t] = unfilled_amount_arr[t] / max(v_curr, 1e-12)
                                         if not in_rebal_delay_episode:
                                             n_rebal_delayed_episodes += 1
                                             rebal_delay_start_arr[t] = True
@@ -843,6 +860,7 @@ def simulate_carry_p0_fixed(
                     else:
                         denom = s_o + f_o / (lev_t * (1.0 - h)) + c_s * s_o + c_f * f_o
                         w_deploy = (1.0 - b_t) * tot_c_entry if use_two_bucket else tot_c_entry
+                        w_deploy *= size_scale
                         q_new = w_deploy / denom
                         fee = (c_s * s_o + c_f * f_o) * q_new
                         m_new = q_new * f_o / (lev_t * (1.0 - h))
@@ -854,8 +872,8 @@ def simulate_carry_p0_fixed(
                         perp_cash = 0.0
                         leftover = max(0.0, tot_c_entry - fee - q_new * s_o - m_new)
                         if use_two_bucket:
-                            exchange_cash = leftover
-                            idle_cash = 0.0
+                            exchange_cash = min(leftover, b_t * tot_c_entry)
+                            idle_cash = max(0.0, leftover - exchange_cash)
                             applied_buf_target = b_t
                         else:
                             idle_cash = leftover
@@ -891,6 +909,7 @@ def simulate_carry_p0_fixed(
         r_m_h = r_margin_ann[t] / HOURS_PER_YEAR
         if idle_cash > 0.0 and r_i_h > 0.0:
             iy = idle_cash * r_i_h
+            idle_yield_arr[t] = iy
             idle_cash += iy
             tot_idle_yield += iy
         if active and margin_principal > 0.0 and r_m_h > 0.0:
@@ -922,8 +941,10 @@ def simulate_carry_p0_fixed(
         nav_t = max(nav_t, 0.0)
         nav_arr[t] = nav_t
         active_arr[t] = active
+        pending_unwind_arr[t] = pending_spot_unwind
         target_lev_arr[t] = current_target_lev if active else np.nan
         short_to_nav_arr[t] = (perp_qty * f_mtm / nav_t) if (active and nav_t > 1e-12) else 0.0
+        short_qty_arr[t] = perp_qty if active else 0.0
         if active:
             active_lev_sum += current_target_lev
             active_lev_count += 1
@@ -971,14 +992,21 @@ def simulate_carry_p0_fixed(
         "ret": ret_arr,
         "rf_h": rf_h,
         "active": active_arr,
+        "pending_unwind": pending_unwind_arr,
         "liquidated": liq_arr,
         "idle_bal": idle_bal_arr,
         "ex_cash_bal": ex_cash_bal_arr,
         "margin_bal": margin_bal_arr,
+        "idle_yield": idle_yield_arr,
+        "shortfall": unfilled_margin_arr,
+        "shortfall_amount": unfilled_amount_arr,
+        "idle_accrual_base": idle_bal_arr,
+        "margin_accrual_base": margin_bal_arr,
         "buf_rescue": buf_rescue_arr,
         "rebal_delay_start": rebal_delay_start_arr,
         "target_lev": target_lev_arr,
         "short_to_nav": short_to_nav_arr,
+        "short_qty": short_qty_arr,
     })
     out_df.attrs["liq_events"] = liq_events
 

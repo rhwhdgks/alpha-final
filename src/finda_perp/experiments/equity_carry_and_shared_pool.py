@@ -33,6 +33,7 @@ from typing import Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import brentq
 
 from finda_perp.evaluation import excess_sharpe
 from finda_perp.experiments.carry_robustness_and_empirical import load_asset_panels, load_empirical_rwa_hourly
@@ -45,9 +46,11 @@ from finda_perp.strategies.carry_sim import (
 from finda_perp.strategies.equity_carry_sim import (
     ALL_EQUITY_SYMBOLS,
     ETF_SYMBOLS,
+    NYSE_EARLY_CLOSE_DATES_2026,
     SINGLE_STOCK_SYMBOLS,
     EquityCarryConfig,
     load_equity_carry_panel,
+    next_equity_settlement_time,
     simulate_equity_carry,
 )
 
@@ -209,7 +212,7 @@ def _us_close_daily_snapshot(
     else:
         wk_s = pd.Series(0.0, index=us_dates)
 
-    return {
+    snapshot = {
         "nav": nav_norm,
         "ret": ret_s,
         "active": act_s,
@@ -219,6 +222,82 @@ def _us_close_daily_snapshot(
         "dep_frac": dep_frac_s,
         "weekend_need": wk_s,
     }
+    if {"spot_value", "unsettled_cash"}.issubset(snap.columns):
+        # A proportional withdrawal liquidates spot and takes its share of
+        # proceeds already in settlement. Both can mature on a later settlement day.
+        snapshot["spot_transit_frac"] = (snap["spot_value"] + snap["unsettled_cash"]) / nav_s
+    return snapshot
+
+
+def paired_pool_collateral_interaction(
+    yield_shared: np.ndarray,
+    yield_separate: np.ndarray,
+    zero_shared: np.ndarray,
+    zero_separate: np.ndarray,
+    total_cal_days: float,
+    block_len: int = 5,
+    n_boot: int = 2000,
+    seed: int = 42,
+) -> dict:
+    """Change in the shared-minus-separate CAGR when idle collateral earns yield."""
+    returns = np.stack([yield_shared, yield_separate, zero_shared, zero_separate])
+    n = returns.shape[1]
+    if n < block_len or block_len < 1 or n_boot < 1 or total_cal_days <= 0.0:
+        raise ValueError("Insufficient common dates or invalid bootstrap parameters")
+    if not np.isfinite(returns).all() or np.any(returns <= -1.0):
+        raise ValueError("Need four finite, aligned return paths above -100%")
+    logs = np.log1p(returns)
+    annualize = 365.0 / total_cal_days
+    cagr = np.expm1(logs.sum(axis=1) * annualize) * 100.0
+    observed = (cagr[0] - cagr[1]) - (cagr[2] - cagr[3])
+    starts = np.random.default_rng(seed).integers(0, n, size=(n_boot, int(np.ceil(n / block_len))))
+    indices = ((starts[:, :, None] + np.arange(block_len)) % n).reshape(n_boot, -1)[:, :n]
+    cagr_boot = np.expm1(logs[:, indices].sum(axis=2) * annualize) * 100.0
+    draws = (cagr_boot[0] - cagr_boot[1]) - (cagr_boot[2] - cagr_boot[3])
+    lo, hi = np.quantile(draws, [0.025, 0.975])
+    return {
+        "return_intervals": n,
+        "interaction_cagr_pp": float(observed),
+        "paired_percentile_ci95_pp": [float(lo), float(hi)],
+        "uncentered_fraction_ge_zero": float(np.mean(draws >= 0.0)),
+        "block_len": block_len,
+        "draws": n_boot,
+        "seed": seed,
+    }
+
+
+def _cash_feasible_pool_weights(
+    drifted: np.ndarray,
+    locked: np.ndarray,
+    flexible_target: np.ndarray,
+    transit_fraction: np.ndarray,
+    trading_fee: np.ndarray,
+    trade_required: np.ndarray,
+    prior_transit: float = 0.0,
+) -> tuple[np.ndarray, float, float, float, float]:
+    """Fund a proportional share of the requested allocation, including settlement and fees."""
+    def budget(scale: float) -> tuple[np.ndarray, float, float, float]:
+        weights = locked + scale * flexible_target
+        reduction = np.maximum(drifted - weights, 0.0)
+        trades = np.abs(weights - drifted) * trade_required
+        return weights, float(reduction @ transit_fraction), float(trades @ trading_fee), float(trades.sum())
+
+    def used_minus_nav(scale: float) -> float:
+        weights, transit, fee, _ = budget(scale)
+        return float(weights.sum()) + prior_transit + transit + fee - 1.0
+
+    tolerance = 1e-12
+    scale = 1.0
+    if used_minus_nav(scale) > 0.0:
+        minimum = used_minus_nav(0.0)
+        if minimum > tolerance:
+            raise ValueError("Locked positions, settlement and trading costs exceed available pool NAV")
+        scale = 0.0 if minimum >= 0.0 else brentq(used_minus_nav, 0.0, 1.0, xtol=1e-14)
+    weights, transit, fee, turnover = budget(scale)
+    remaining = 1.0 - float(weights.sum()) - prior_transit - transit - fee
+    if not np.isfinite(remaining) or remaining < -tolerance:
+        raise ValueError("Unfunded shared-pool allocation")
+    return weights, transit, fee, turnover, max(0.0, remaining)
 
 
 def build_shared_pool_comparison(
@@ -231,6 +310,8 @@ def build_shared_pool_comparison(
     crypto_one_way_fee: float = CRYPTO_ONE_WAY_FEE,
     equity_one_way_fee: float = EQUITY_ONE_WAY_FEE,
     t_plus_1_transit: bool = True,
+    require_equity_transit_data: bool = False,
+    signal_lag_sessions: int = 0,
 ) -> Tuple[Dict[str, Tuple[np.ndarray, float]], Dict[str, float]]:
     """Compute strictly capital-conserving daily returns on `(t_0, t_1], ..., (t_{N-2}, t_{N-1}]`.
 
@@ -238,18 +319,42 @@ def build_shared_pool_comparison(
       - Silo portfolios (`Crypto_Only`, `Equity_Only`, `Separate_Silos_50_50`) use exact buy-and-hold
         NAV averaging across standalone sleeves (zero daily cash transfers across silo walls).
       - `Dynamic_Shared_Pool` (and `Dynamic_Shared_Pool_Weekly` sensitivity):
-          * Uses strictly lagged `held = active | pending_unwind` (never drops unhedged spot after liq!).
+          * Selects allocation candidates using the close state from `signal_lag_sessions`
+            US sessions before the allocation close. Flat or frozen sleeves cannot receive
+            new capital. Allocation at closing sleeve NAV is a portfolio simulation.
           * Tracks post-return drifted weights `w_drift` before computing turnover `|w_curr - w_drift|`.
           * Scales one-way fee by actual sleeve deployed notional fraction (`dep_frac`) using exact
             `FEE_TIERS["low"]` (2.43bp crypto) and 3.80bp equity.
-          * Enforces `T+1` equity cross-asset transit: freed equity spot capital (`~0.80 * shrink`)
-            earns 0% and is unavailable for 1 US trading day before redeployment or BUIDL yield.
+          * Applies one US settlement interval to a proportional withdrawal's spot value
+            and unsettled sale proceeds. Legacy snapshots default to an 80% fraction.
+            Dividend payment and broker-to-exchange transfer delays are not modeled at pool level.
           * Reports ACTUAL sleeve-weighted `ex_cash` (not a constant 2% target identity!).
     """
     c_syms = list(c_snaps.keys())
     e_syms = list(e_snaps.keys())
     n_c, n_e = len(c_syms), len(e_syms)
     n_all = n_c + n_e
+    if not (0.0 <= shared_buf <= 1.0 and 0.0 < max_single_w <= 1.0):
+        raise ValueError("Pool buffer and sleeve cap must be valid capital fractions")
+    if not isinstance(signal_lag_sessions, (int, np.integer)) or signal_lag_sessions < 0:
+        raise ValueError("signal_lag_sessions must be a non-negative integer")
+    if not (us_dates.is_unique and us_dates.is_monotonic_increasing and len(us_dates) >= 2):
+        raise ValueError("Need at least two strictly increasing US close dates")
+    missing_transit = [s for s in e_syms if "spot_transit_frac" not in e_snaps[s]]
+    if t_plus_1_transit and require_equity_transit_data and missing_transit:
+        raise ValueError(f"Missing equity settlement fractions for {missing_transit}")
+    settlement = pd.DataFrame({
+        s: e_snaps[s].get("spot_transit_frac", pd.Series(0.8, index=us_dates))
+        for s in e_syms
+    }).reindex(us_dates)
+    if t_plus_1_transit and not (
+        np.isfinite(settlement.to_numpy()).all()
+        and (settlement.to_numpy() >= 0).all()
+    ):
+        raise ValueError("Equity settlement fractions must be finite and non-negative")
+    # The terminal unwind fee can lower normalized sleeve NAV below its spot
+    # value. A withdrawal locks at most its full capital allocation.
+    settle_equity = settlement.clip(upper=1.0).shift(1).fillna(0.0).to_numpy(dtype=float)
 
     df_cn = pd.DataFrame({s: c_snaps[s]["nav"] for s in c_syms}).reindex(us_dates).ffill()
     df_en = pd.DataFrame({s: e_snaps[s]["nav"] for s in e_syms}).reindex(us_dates).ffill()
@@ -284,9 +389,25 @@ def build_shared_pool_comparison(
     all_r = pd.concat([df_cr, df_er], axis=1).to_numpy(dtype=float)
     all_h = pd.concat([df_ch, df_eh], axis=1).to_numpy(dtype=float)
     all_p = pd.concat([df_cp, df_ep], axis=1).to_numpy(dtype=float)
+    candidates = np.zeros_like(all_h, dtype=bool)
+    if signal_lag_sessions < len(all_h):
+        source = slice(0, len(all_h) - signal_lag_sessions)
+        candidates[signal_lag_sessions:] = (all_h[source] > 0.5) & (all_p[source] < 0.5)
     all_d = pd.concat([df_cd, df_ed], axis=1).to_numpy(dtype=float)
     all_x = pd.concat([df_cx, df_ex], axis=1).to_numpy(dtype=float)
-    is_equity_mask = np.concatenate([np.zeros(n_c, dtype=bool), np.ones(n_e, dtype=bool)])
+    all_transit = np.zeros((len(us_dates), n_all))
+    if t_plus_1_transit:
+        all_transit[:, n_c:] = settle_equity
+        # Dates are either UTC session labels or UTC closing-bar times. The
+        # observation used for allocation is the actual close of that session.
+        market_closes = [
+            pd.Timestamp(
+                year=d.year, month=d.month, day=d.day,
+                hour=13 if d.date().isoformat() in NYSE_EARLY_CLOSE_DATES_2026 else 16,
+                tz="America/New_York",
+            ) for d in us_dates
+        ]
+        maturities = [next_equity_settlement_time(t) for t in market_closes[:-1]]
     one_way_fees = np.concatenate([
         np.full(n_c, float(crypto_one_way_fee), dtype=float),
         np.full(n_e, float(equity_one_way_fee), dtype=float),
@@ -301,74 +422,45 @@ def build_shared_pool_comparison(
         transit_arr = np.zeros(n_d - 1, dtype=float)
 
         w_drift = np.zeros(n_all, dtype=float)
-        unsettled_transit = 0.0  # Equity spot proceeds in 1-day T+1 transit (0% yield, unavailable)
+        pending_transit: dict[pd.Timestamp, float] = {}
+        max_budget_error = 0.0
         tot_turnover = 0.0
         tot_fees = 0.0
 
         for idx_out, i in enumerate(range(1, n_d)):
+            if t_plus_1_transit:
+                pending_transit = {t: w for t, w in pending_transit.items() if t > market_closes[i - 1]}
+            prior_transit = sum(pending_transit.values())
             held_mask = all_h[i] > 0.5
             pend_mask = all_p[i] > 0.5
             is_rebal_day = True
             if weekly_entry_only and idx_out > 0:
                 is_rebal_day = us_dates[i - 1].isocalendar().week != us_dates[i - 2].isocalendar().week
 
-            # Solve exact fixed-point for simultaneous T+1 transit + cash-funded rebalancing fees so that:
-            #   w_curr.sum() + w_idle_tt + w_extra_buf + transit_i + fee_i == 1.0  (ZERO implicit borrowing!)
-            # Frozen sleeves (`pend_mask`: liquidated off-hours awaiting next US close) cannot be trimmed or added!
-            w_locked = np.where(pend_mask & (w_drift > 1e-12), w_drift, 0.0)
-            locked_sum = float(w_locked.sum())
-            flex_mask = held_mask & (~pend_mask)
-
-            def _compute_transit_and_fee(w_cand: np.ndarray) -> Tuple[float, float, float]:
-                tr = 0.0
-                fe = 0.0
-                tu = 0.0
-                for j in range(n_all):
-                    if t_plus_1_transit and is_equity_mask[j] and (w_drift[j] - w_cand[j] > 1e-12):
-                        tr += 0.80 * (w_drift[j] - w_cand[j])
-                    if pend_mask[j]:
-                        continue
-                    notional_scale = max(float(all_d[i, j]), 0.5) if held_mask[j] else 0.8
-                    if w_cand[j] > w_drift[j] + 1e-12:
-                        dw = w_cand[j] - w_drift[j]
-                        tu += dw
-                        fe += dw * notional_scale * one_way_fees[j]
-                    elif 1e-12 < w_cand[j] < w_drift[j] - 1e-12:
-                        dw = w_drift[j] - w_cand[j]
-                        tu += dw
-                        fe += dw * notional_scale * one_way_fees[j]
-                return min(1.0, tr), fe, tu
-
-            # Monotone fixed-point iteration (converges to <1e-12 in 3-5 passes)
-            avail_for_flex = max(0.0, 1.0 - locked_sum)
-            w_curr = w_locked.copy()
-            transit_i, fee_i, turn_i = 0.0, 0.0, 0.0
-            for _ in range(12):
-                w_cand = w_locked.copy()
-                if is_rebal_day:
-                    k_flex = int(flex_mask.sum())
-                    if k_flex > 0 and avail_for_flex > 1e-12:
-                        w_each = min(float(max_single_w), avail_for_flex / k_flex)
-                        w_cand[flex_mask] = w_each
-                else:
-                    for j in range(n_all):
-                        if flex_mask[j] and w_drift[j] > 1e-12:
-                            w_cand[j] = w_drift[j]
-                    s_flex = float(w_cand[flex_mask].sum())
-                    if s_flex > avail_for_flex and s_flex > 1e-12:
-                        w_cand[flex_mask] *= avail_for_flex / s_flex
-
-                tr_new, fe_new, tu_new = _compute_transit_and_fee(w_cand)
-                next_avail = max(0.0, 1.0 - locked_sum - tr_new - fe_new)
-                w_curr, transit_i, fee_i, turn_i = w_cand, tr_new, fe_new, tu_new
-                if abs(next_avail - avail_for_flex) <= 1e-12 and (float(w_curr.sum()) + transit_i + fee_i <= 1.0 + 1e-12):
-                    break
-                avail_for_flex = next_avail
-
-            w_tot = float(w_curr.sum())
-            w_unalloc_settled = max(0.0, 1.0 - transit_i - fee_i - w_tot)
+            w_locked = np.where(pend_mask, w_drift, 0.0)
+            tradable = held_mask & (~pend_mask)
+            flex_mask = tradable & candidates[i]
+            if is_rebal_day and flex_mask.any():
+                free = max(0.0, 1.0 - float(w_locked.sum()) - prior_transit)
+                flexible_target = flex_mask * min(max_single_w, free / int(flex_mask.sum()))
+            else:
+                flexible_target = np.where(flex_mask, w_drift, 0.0)
+            # Flat sleeves paid both exit fees in their own returns. Only a
+            # resize of a still-held sleeve adds incremental market turnover.
+            trading_fee = np.maximum(all_d[i], 0.5) * one_way_fees
+            w_curr, new_transit, fee_i, turn_i, w_unalloc_settled = _cash_feasible_pool_weights(
+                w_drift, w_locked, flexible_target, all_transit[i], trading_fee, tradable, prior_transit,
+            )
+            if new_transit > 0.0:
+                maturity = maturities[i - 1]
+                pending_transit[maturity] = pending_transit.get(maturity, 0.0) + new_transit
+            transit_i = prior_transit + new_transit
             w_idle_tt = (1.0 - shared_buf) * w_unalloc_settled
             w_extra_buf = shared_buf * w_unalloc_settled
+            budget_error = abs(float(w_curr.sum()) + w_idle_tt + w_extra_buf + transit_i + fee_i - 1.0)
+            if budget_error > 1e-12:
+                raise ArithmeticError(f"Shared-pool capital discrepancy on {us_dates[i-1]}: {budget_error}")
+            max_budget_error = max(max_budget_error, budget_error)
 
             tot_turnover += turn_i
             tot_fees += fee_i
@@ -385,9 +477,11 @@ def build_shared_pool_comparison(
             ex_cash_arr[idx_out] = (float(np.dot(w_curr, all_x[i])) + w_extra_buf) * 100.0
             transit_arr[idx_out] = transit_i * 100.0
 
-            denom_nav = max(1.0 + net_ret, 1e-9)
+            denom_nav = 1.0 + net_ret
+            if not np.isfinite(denom_nav) or denom_nav <= 0.0:
+                raise ValueError(f"Shared-pool NAV exhausted on {us_dates[i]}")
             w_drift = (w_curr * (1.0 + all_r[i])) / denom_nav
-            unsettled_transit = transit_i
+            pending_transit = {t: w / denom_nav for t, w in pending_transit.items()}
 
         return ret_p, {
             "Actual_AvgDeployed_pct": round(float(dep_arr.mean()), 2),
@@ -396,6 +490,7 @@ def build_shared_pool_comparison(
             "AvgUnsettledTransit_pct": round(float(transit_arr.mean()), 2),
             "CumPoolRebalTurnover_pct": round(tot_turnover * 100.0, 1),
             "CumPoolRebalFees_bp": round(tot_fees * 10_000.0, 1),
+            "MaxBudgetResidual_NAV": max_budget_error,
         }
 
     ret_shared, diag_daily = _run_dynamic_pool(weekly_entry_only=False)
@@ -406,6 +501,9 @@ def build_shared_pool_comparison(
         "WeeklyRebal_CumTurnover_pct": diag_weekly["CumPoolRebalTurnover_pct"],
         "WeeklyRebal_CumFees_bp": diag_weekly["CumPoolRebalFees_bp"],
         "WeeklyRebal_ActualDeployed_pct": diag_weekly["Actual_AvgDeployed_pct"],
+        "WeeklyRebal_MaxBudgetResidual_NAV": diag_weekly["MaxBudgetResidual_NAV"],
+        "EquityTransitProxySleeves": len(missing_transit) if t_plus_1_transit else 0,
+        "SignalLag_USSessionsBeforeAllocationClose": int(signal_lag_sessions),
         "Crypto_AvgHeld_pct": round(float(df_ch.iloc[1:].mean(axis=1).mean()) * 100.0, 2),
         "Equity_AvgHeld_pct": round(float(df_eh.iloc[1:].mean(axis=1).mean()) * 100.0, 2),
     }
@@ -675,17 +773,15 @@ def run_window3_study() -> None:
         c_snaps_usyc[sym] = _us_close_daily_snapshot(out_cu, us_dates_w3, us_close_ts_w3)
         c_snaps_usdt_same[sym] = _us_close_daily_snapshot(out_c_same, us_dates_w3, us_close_ts_w3)
         c_snaps_usdt_nofed[sym] = _us_close_daily_snapshot(out_c_nofed, us_dates_w3, us_close_ts_w3)
-        c_hourly_act_buidl[sym] = out_cb["active"].to_numpy(dtype=bool)
-        c_hourly_act_usdt_same[sym] = out_c_same["active"].to_numpy(dtype=bool)
+        common_window = out_cb["time"] >= W3_EWMA_SWITCH
+        c_hourly_act_buidl[sym] = out_cb.loc[common_window, "active"].to_numpy(dtype=bool)
+        c_hourly_act_usdt_same[sym] = out_c_same.loc[common_window, "active"].to_numpy(dtype=bool)
 
     # Verify HOURLY active-path identity between Real_BUIDL and USDT_SameFedwire across all 16 sleeves!
-    same_path_mismatches = 0
-    for sym in expected_crypto:
-        if not np.array_equal(c_hourly_act_buidl[sym], c_hourly_act_usdt_same[sym]):
-            same_path_mismatches += 1
-    for sym in ALL_EQUITY_SYMBOLS:
-        if not np.array_equal(eq_hourly_act_buidl[sym], eq_hourly_act_usdt[sym]):
-            same_path_mismatches += 1
+    buidl_active = {**c_hourly_act_buidl, **eq_hourly_act_buidl}
+    zero_active = {**c_hourly_act_usdt_same, **eq_hourly_act_usdt}
+    mismatch_hours = {sym: int(np.count_nonzero(path != zero_active[sym])) for sym, path in buidl_active.items()}
+    same_path_mismatches = sum(n > 0 for n in mismatch_hours.values())
 
     # Strictly Fedwire-closed weekend/holiday single-sleeve pre-topup shortfall peak
     eq_max_weekend_shortfall_pct = float(
@@ -722,10 +818,12 @@ def run_window3_study() -> None:
     })
 
     stored_shared: Dict[str, np.ndarray] = {}
+    stored_separate: Dict[str, np.ndarray] = {}
     variant_diags: Dict[str, Dict[str, float]] = {}
     for vname, csn, esn, ir in pool_variants:
         res_map, diag = build_shared_pool_comparison(
-            us_dates_w3, csn, esn, ir, shared_buf=0.02, max_single_w=0.15, t_plus_1_transit=True
+            us_dates_w3, csn, esn, ir, shared_buf=0.02, max_single_w=0.15,
+            t_plus_1_transit=True, require_equity_transit_data=True, signal_lag_sessions=1,
         )
         variant_diags[vname] = diag
         for arch, (rarr, util) in res_map.items():
@@ -744,6 +842,7 @@ def run_window3_study() -> None:
                 "DailyES95_pct": round(_consistent_es95(rarr), 3),
             })
         stored_shared[vname] = res_map["Dynamic_Shared_Pool"][0]
+        stored_separate[vname] = res_map["Separate_Silos_50_50"][0]
 
         for ctrl_arch in ("Separate_Silos_50_50", "Crypto_Only", "Equity_Only"):
             bt = _paired_bootstrap_portfolio(
@@ -763,9 +862,10 @@ def run_window3_study() -> None:
                 **bt,
             })
 
-    # Unconfounded pure idle-cash yield isolation (identical Fedwire constraints) vs realistic USDT (no Fedwire)
+    # Active flags describe holding decisions. Reinvested balances and order
+    # quantities can still differ between matched-constraint collateral paths.
     for ctrl_var, label_var in [
-        ("USDT_SameFedwire_All11Eq", "PureYield_BUIDL_vs_USDT_SameFedwire"),
+        ("USDT_SameFedwire_All11Eq", "MatchedFedwire_BUIDL_vs_USDT"),
         ("USDT_NoFedwire_All11Eq", "Realistic_BUIDL_vs_USDT_NoFedwire"),
     ]:
         bt_rwa = _paired_bootstrap_portfolio(
@@ -785,6 +885,11 @@ def run_window3_study() -> None:
             **bt_rwa,
         })
 
+    buidl, zero = "Real_BUIDL_All11Eq", "USDT_SameFedwire_All11Eq"
+    interaction = paired_pool_collateral_interaction(
+        stored_shared[buidl], stored_separate[buidl], stored_shared[zero], stored_separate[zero],
+        total_cal_days_w3,
+    )
     df_eq_reg = pd.DataFrame(eq_regime_rows)
     df_eq_as = pd.DataFrame(eq_asset_rows)
     df_pool = pd.DataFrame(pool_rows)
@@ -812,6 +917,11 @@ def run_window3_study() -> None:
         "crypto_one_way_fee_bp": round(CRYPTO_ONE_WAY_FEE * 10_000.0, 2),
         "equity_one_way_fee_bp": round(EQUITY_ONE_WAY_FEE * 10_000.0, 2),
         "same_fedwire_active_path_mismatches": int(same_path_mismatches),
+        "active_path_mismatched_symbol_hours": sum(mismatch_hours.values()),
+        "active_path_mismatched_hours_by_symbol": mismatch_hours,
+        "active_path_definition": "Hourly active flags only; quantities and cash balances may differ.",
+        "equity_pool_transit_rule": "Withdrawn spot value and unsettled proceeds mature at the modeled T+1 settlement timestamp. Unavailable balances carry across trading days closed to settlement.",
+        "collateral_pool_interaction": interaction,
         "bootstrap_spec": "paired uncentered circular block bootstrap, B=2000, block_len=5 US days, one-sided sign proportions",
         "equity_single_sleeve_max_weekend_shortfall_pct": round(eq_max_weekend_shortfall_pct, 3),
         "shared_pool_diagnostics": variant_diags,

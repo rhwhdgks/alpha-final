@@ -405,3 +405,23 @@ def test_same_rule_two_bucket_zero_buffer_control_and_actual_unwind_ledger():
     assert math.isclose(ev[0]["spot_unwind_price"], 92.0, rel_tol=1e-6)
     assert ev[0]["spot_unwind_time"] == str(out.loc[4, "time"])
     assert ev[0]["spot_unwind_fee"] > 0.0
+
+
+def test_overlay_scales_both_legs_and_keeps_saved_budget_outside_exchange():
+    df = _make_hourly_df([100.] * 4, [100.] * 4, [101.] * 4, [101.] * 4, rf=0.0)
+    base = dict(
+        df=df, spec=CollateralSpec("Cash", "zero", "zero", haircut=0),
+        tier="zero", leverage=4.0, exchange_buffer_target=0.02,
+        rebal_hours=1.0, initial_wealth=1.0,
+    )
+    _, full = simulate_carry_p0_fixed(**base)
+    _, scaled = simulate_carry_p0_fixed(**base, deployment_scale=np.array([1., 0.5, 1., 1.]))
+    np.testing.assert_allclose(scaled["short_qty"], full["short_qty"] * [1., 1., 0.5, 1.])
+    # Both legs are booked at the same unit quantity; at fixed prices NAV never changes.
+    np.testing.assert_allclose(scaled["nav"], 1.)
+    assert math.isclose(scaled.loc[2, "ex_cash_bal"], 0.02)
+    assert math.isclose(scaled.loc[2, "idle_bal"], 0.49)
+    assert math.isclose(scaled.loc[2, "margin_bal"], 101. * scaled.loc[2, "short_qty"] / 4.)
+    _, scaled_entry = simulate_carry_p0_fixed(**base, deployment_scale=np.full(4, 0.5))
+    assert math.isclose(scaled_entry.loc[1, "idle_bal"], 0.49)
+    assert math.isclose(scaled_entry.loc[1, "ex_cash_bal"], 0.02)
