@@ -1,6 +1,8 @@
 """Compare funded VolOnly buffer paths on common clocks and attribute the NAV change."""
 from __future__ import annotations
 
+import argparse
+
 import numpy as np
 import pandas as pd
 
@@ -14,12 +16,13 @@ from finda_perp.experiments.joint_carry_overlay import (
     summarize_sleeves,
 )
 
-OUT = ROOT / "results" / "runs" / "carry_buffer_attribution"
+OUT = ROOT / "results" / "runs" / "carry_buffer_attribution_conference"
+LEGACY_OUT = ROOT / "results" / "runs" / "carry_buffer_attribution"
 
 
-def evaluate(start_bar, end_bar, buffer):
+def evaluate(start_bar, end_bar, buffer, *, include_soxl=False):
     crypto, _ = run_crypto(collateral="BUIDL", buffer=buffer, end=end_bar)
-    equity, _ = run_equity(collateral="BUIDL", buffer=buffer, end=end_bar)
+    equity, _ = run_equity(collateral="BUIDL", buffer=buffer, end=end_bar, include_soxl=include_soxl)
     closes = pd.DatetimeIndex(equity.loc[equity.is_us_close, "time"].unique()).sort_values()
     closes = closes[closes >= start_bar]
     if len(closes) < 2 or closes[0] != start_bar or closes[-1] != end_bar:
@@ -111,7 +114,7 @@ def evaluate(start_bar, end_bar, buffer):
     }
 
 
-def main():
+def main(*, include_soxl=False):
     periods = {
         "primary": (pd.Timestamp("2026-05-18 19:00Z"), CLOCK[-1]),
         "extension": (CLOCK[-1], pd.Timestamp("2026-11-20 20:00Z")),
@@ -120,15 +123,18 @@ def main():
     tables = {name: [] for name in ("assets", "daily", "peak", "events")}
     for period, (start, end) in periods.items():
         for buffer in (0.0, 0.02, 0.05):
-            summary, detail = evaluate(start, end, buffer)
+            summary, detail = evaluate(start, end, buffer, include_soxl=include_soxl)
             summaries.append(dict(period=period, **summary))
             for name, frame in detail.items():
                 tables[name].append(frame.assign(period=period, buffer=buffer))
-    OUT.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(summaries).to_csv(OUT / "totals.csv", index=False)
+    out = LEGACY_OUT if include_soxl else OUT
+    out.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(summaries).to_csv(out / "totals.csv", index=False)
     for name, frames in tables.items():
-        pd.concat(frames, ignore_index=True).to_csv(OUT / f"{name}.csv", index=False)
+        pd.concat(frames, ignore_index=True).to_csv(out / f"{name}.csv", index=False)
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--include-soxl", action="store_true", help="Reproduce the legacy 11-equity sample.")
+    main(include_soxl=parser.parse_args().include_soxl)

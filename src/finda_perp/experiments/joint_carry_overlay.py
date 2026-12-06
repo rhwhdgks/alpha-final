@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import pathlib
@@ -22,7 +23,8 @@ from finda_perp.experiments.equity_carry_and_shared_pool import (
 )
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
-OUT = ROOT / "results" / "runs" / "joint_carry_overlay"
+OUT = ROOT / "results" / "runs" / "joint_carry_overlay_ex_soxl"
+LEGACY_OUT = ROOT / "results" / "runs" / "joint_carry_overlay"
 POLICIES = ("fixed4", "volonly", "crowding", "fixed_matched", "vol_matched")
 SCENARIOS = (("BUIDL", 0.02), ("USDT", 0.02), ("BUIDL", 0.0), ("BUIDL", 0.05), ("USYC", 0.02))
 MARKETS = ("crypto", "equity")
@@ -174,30 +176,33 @@ def fixed_path_interest(books, weights, rates):
     )
 
 
-def scenario_study(extension=False):
-    from finda_perp.experiments.crypto_carry_overlay import run_crypto
-    from finda_perp.experiments.equity_carry_overlay import run_equity
+def scenario_study(extension=False, *, include_soxl=False):
+    from finda_perp.experiments.crypto_carry_overlay import SYMBOLS, run_crypto
+    from finda_perp.experiments.equity_carry_overlay import invested_equity_symbols, run_equity
 
     clock = CLOCK
     scenarios = SCENARIOS
+    invested = {"crypto": list(SYMBOLS), "equity": list(invested_equity_symbols(include_soxl))}
     if extension:
         clock = pd.date_range(CLOCK[0], "2026-11-20 20:00:00+00:00", freq="h")
         scenarios = (("BUIDL", 0.02),)
-    out_dir = OUT / "november" if extension else OUT
+    out_dir = LEGACY_OUT if include_soxl else OUT
+    if extension:
+        out_dir = out_dir / "november"
     out_dir.mkdir(parents=True, exist_ok=True)
     performance, bootstrap, splits, daily_tables, architectures, pool_paths = [], [], [], [], [], {}
     diagnostics = {}
     for collateral, buffer in scenarios:
         print(f"Running {collateral} with buffer {buffer:.0%}", flush=True)
         c, cd = run_crypto(collateral=collateral, buffer=buffer, end=clock[-1])
-        e, ed = run_equity(collateral=collateral, buffer=buffer, end=clock[-1])
+        e, ed = run_equity(collateral=collateral, buffer=buffer, end=clock[-1], include_soxl=include_soxl)
         key = f"{collateral}_{buffer:.0%}"
         diagnostics[key] = {"crypto": cd, "equity": ed}
         all_books = pd.concat([c, e], ignore_index=True)
         if set(all_books.market) != set(MARKETS) or set(all_books.policy) != set(POLICIES):
             raise ValueError("Missing market or policy in hourly study")
         sizes = all_books.groupby(["market", "policy", "symbol"], observed=True).size()
-        if len(sizes) != 16 * len(POLICIES) or not (sizes == len(clock)).all():
+        if len(sizes) != sum(map(len, invested.values())) * len(POLICIES) or not (sizes == len(clock)).all():
             raise ValueError("Incomplete hourly sleeves")
         clocks = pd.DatetimeIndex(e.loc[e.is_us_close, "time"].drop_duplicates()).sort_values()
         market_closes = e[e.is_us_close].groupby(["policy", "symbol"], observed=True)["time"]
@@ -228,8 +233,8 @@ def scenario_study(extension=False):
             select = all_books[all_books.policy == policy]
             books = select.set_index(["time", "symbol"]).sort_index()
             by_market = {m: sorted(select.loc[select.market == m, "symbol"].unique()) for m in MARKETS}
-            if [len(by_market[m]) for m in MARKETS] != [5, 11]:
-                raise ValueError("Expected five crypto and eleven equity sleeves")
+            if any(set(by_market[m]) != set(invested[m]) for m in MARKETS):
+                raise ValueError("Investment universe mismatch in policy ledgers")
             if books.index.has_duplicates or not books.index.get_level_values("time").unique().equals(clock):
                 raise ValueError("Unexpected timestamp grid")
             if (
@@ -342,6 +347,9 @@ def scenario_study(extension=False):
     for name, table in outputs.items():
         table.to_csv(out_dir / f"{name}.csv", index=False)
     manifest = {
+        "invested_symbols": invested,
+        "equity_crowding_measurement_symbols": ed["crowding_measurement_symbols"],
+        "include_soxl": include_soxl,
         "sessions": n,
         "calendar_days": days,
         "hourly_bars_per_sleeve": len(clock),
@@ -390,5 +398,8 @@ def scenario_study(extension=False):
 
 
 if __name__ == "__main__":
-    scenario_study()
-    scenario_study(extension=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--include-soxl", action="store_true", help="Reproduce the original 16-sleeve investment universe.")
+    args = parser.parse_args()
+    scenario_study(include_soxl=args.include_soxl)
+    scenario_study(extension=True, include_soxl=args.include_soxl)

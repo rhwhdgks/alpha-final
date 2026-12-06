@@ -1,4 +1,4 @@
-"""Matched-exposure carry policies on the cached 11 equity/ETF spot–perp pairs."""
+"""Carry policies on ten equity/ETF pairs, optionally including the leveraged ETF SOXL."""
 from __future__ import annotations
 
 import json
@@ -19,6 +19,11 @@ from finda_perp.strategies.equity_carry_sim import (
 START = pd.Timestamp("2026-05-16 00:00:00", tz="UTC")
 END = pd.Timestamp("2026-10-30 19:00:00", tz="UTC")
 POLICIES = ("fixed4", "volonly", "crowding", "fixed_matched", "vol_matched")
+
+
+def invested_equity_symbols(include_soxl: bool = False) -> tuple[str, ...]:
+    """Return the investment universe; crowding is always measured on the archived panel."""
+    return tuple(symbol for symbol in ALL_EQUITY_SYMBOLS if include_soxl or symbol != "SOXL")
 
 
 @lru_cache(maxsize=1)
@@ -52,7 +57,7 @@ def equity_session_crowding(end: pd.Timestamp = END) -> tuple[pd.DataFrame, pd.D
 
 def run_equity(
     collateral: str = "BUIDL", buffer: float = 0.02, pretrade_sizing_reserve: float = 0.0,
-    start: pd.Timestamp = START, end: pd.Timestamp = END,
+    start: pd.Timestamp = START, end: pd.Timestamp = END, include_soxl: bool = False,
 ) -> tuple[pd.DataFrame, dict]:
     """Start each independent sleeve at one unit of NAV and return hourly end-bar state."""
     if collateral not in ("BUIDL", "USDT", "USYC") or not 0 <= buffer < 1:
@@ -69,7 +74,8 @@ def run_equity(
         return load_empirical_rwa_hourly(routes[collateral], t)
 
     frames, audits = [], []
-    for symbol in ALL_EQUITY_SYMBOLS:
+    invested = invested_equity_symbols(include_soxl)
+    for symbol in invested:
         df = load_equity_carry_panel(symbol, rwa_hourly_fn=annual_yield)
         in_window = df.time.between(start, end)
         if not df.loc[in_window, "time"].reset_index(drop=True).equals(
@@ -122,4 +128,11 @@ def run_equity(
                 "mean_exchange_cash_to_nav": float((curve.ex_cash / curve.nav).mean()),
                 "liquidations": summary["Liquidations"],
             })
-    return pd.concat(frames, ignore_index=True), {"collateral": collateral, "buffer": buffer, "pretrade_sizing_reserve": pretrade_sizing_reserve, "runs": audits}
+    return pd.concat(frames, ignore_index=True), {
+        "collateral": collateral,
+        "buffer": buffer,
+        "pretrade_sizing_reserve": pretrade_sizing_reserve,
+        "invested_symbols": list(invested),
+        "crowding_measurement_symbols": list(scale_daily.columns),
+        "runs": audits,
+    }
