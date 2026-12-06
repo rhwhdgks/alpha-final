@@ -80,5 +80,65 @@
       "peak.csv": "799a386d9e271835bb75e397ac77f91ee73740923b02925e1577579a770f57c2",
       "totals.csv": "8b982723a0a5076861c9627ad3c0e181d588f26478b14998a52e9efdb76e4558"
     }
+  },
+  "conference_ex_soxl": {
+    "implementation_commit": "190f3c2",
+    "equity_signal_universe_size": 50,
+    "modules": {
+      "joint_carry_overlay": {
+        "directory": "joint_carry_overlay_ex_soxl",
+        "sha256": {
+          "architectures.csv": "31be111807fa7d932d73e3a66296d95b95dceb2d55cafeab84ce27078efba46f",
+          "collateral_2x2.csv": "e9a16975256ed1b65d6ab504eada2d5055ee10dbfecdd61d04a576d4366d7632",
+          "daily.csv": "a49cf0854c8e1027dde61fb0a26fff8cb3c23c80399fbc239a7a59c65dd19117",
+          "november/architectures.csv": "f5b28aa179a43daed79995771465eef897890ac03b04a41b1fbbbda29d468124",
+          "november/daily.csv": "f7dc436dc4dc151859e60ea87e447af5f083b97073eef3c9bd89d3daa274d83e",
+          "november/performance.csv": "5e7cb0507a9d7e4e8a941073596843d8d2af693bf41634947841204c08bbdcdc",
+          "paired.csv": "f2e845411967a7b9931a14430dbfc67946e31d48aed5208486cac870574d5f87",
+          "performance.csv": "c8dea710117645bbe269e79fbd3cade6db3a5d6b7c8552d0d4735165f791776a",
+          "pool_interaction.csv": "850c05327abdf6cfcf373792b81df34741eb599ee1011932b86fbb71329082a7",
+          "manifest.json": "83d9abad323c4ae0543b6758da3d78b910fdbeec4a84bc6f502635e140432f7f",
+          "november/manifest.json": "caf91a4e5fc60015f875bed31f165f749b369a41f7fc6d256baf0a3877d04e7b"
+        }
+      },
+      "carry_buffer_attribution": {
+        "directory": "carry_buffer_attribution_conference",
+        "sha256": {
+          "assets.csv": "a080e7517ab02b34dedee787eafcc9b918ebccbae64dbb04dfb50beb8d12b09e",
+          "daily.csv": "a161b91d2d45e04d02f5aa16d6daf596d16af30da9162e8626ff61b767a39ffb",
+          "events.csv": "92940d8ae1dc88391dfff3c5390a7b885d40acbf2d445b5d7cf34894efaed341",
+          "peak.csv": "a5c618fb65816ea1b70e3b0937ae008f05e0d61a3f2546226bd84859bb6326d9",
+          "totals.csv": "a017ece190eed9569b31c6d2fc73afe556920e8b9cd907e8f0a92c7b0d4d47cc"
+        }
+      },
+      "carry_cash_horizon": {
+        "directory": "carry_cash_horizon",
+        "sha256": {
+          "sessions.csv": "ca318e9e3e60fab54cbd3fd086d56bdb829a0ffaf253de3355833d1300d57e9e",
+          "summary.csv": "0ace97d22d6db27a08f2b9598f5b8ffe9e12098802dded87196bfa3201e0c929"
+        }
+      }
+    },
+    "invested_symbols": {
+      "crypto": [
+        "BTCUSDT",
+        "ETHUSDT",
+        "XRPUSDT",
+        "DOGEUSDT",
+        "SOLUSDT"
+      ],
+      "equity": [
+        "SPY",
+        "QQQ",
+        "EWY",
+        "NVDA",
+        "TSLA",
+        "MU",
+        "GOOGL",
+        "INTC",
+        "COIN",
+        "MSTR"
+      ]
+    }
   }
 }
