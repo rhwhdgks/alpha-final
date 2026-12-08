@@ -15,7 +15,7 @@
 
 - **전략 비교**: 동일 주문·두 잔고 이자 경로의 5세션 대응 블록 부트스트랩(10,000회)에서 `VolOnly − Fixed4 = −0.0068%p`(95% CI `[−0.0259, +0.0078]%p`)로 0을 포함해 두 정책 간 유의한 차이를 확인하지 못했다. `VolOnly − Crowding`은 `+0.3942%p`(`[+0.2733, +0.5064]%p`)로 관측 우위를 보였다(수수료 차이 `23.24bp` 포함).
 - **담보 이자 원천 & 가정 OES 계약 민감도**: VolOnly 고정경로에서 대기자금과 납입 증거금 원금 이자는 각각 `4.42bp`와 `32.54bp`(합계 `36.97bp`, 증거금 비중 **88.03%**)다. 원장 내부에 가정한 기관 OES 조건(**헤어컷 2% · 연 수탁비 25bp**)을 직접 반영하면 VolOnly 수익은 **2.7299%**(무마찰 온레저 `2.7602%` 대비 `−3.03bp`, 동일 25bp 수탁비 차감 패시브 BUIDL `1.6114%` 대비 `+1.1185%p`, 청산 0건)였다. 반면 미국주식 무기한선물이 BUIDL 담보 적격에서 제외(주식 현금 증거금 · 헤어컷 0% · 이자 0%)되면 수익은 **2.4295%**(15종 OES 대비 `−30.05bp`)로 낮아진다. [3개 설계 간 담보 이자 연결표 및 OES 민감도](docs/executive_summary.md#온레저-oes-담보-계약헤어컷수탁비주식-적격성과-실행-시차-민감도)
-- **실행 여유폭**: VolOnly의 전액 BUIDL(`1.7408%`) 대비 추가수익 `1.0154%p`는 기존 수수료(48.86bp) 외에 양쪽 체결 명목당 평균 **3.85bp**의 추가 비용이 들면 소진된다. [2% 버퍼와 실행비용 검수](docs/executive_summary.md#공통-원장의-버퍼와-실행비용-검수)
+- **실행 여유폭 & 모형별 손익분기 운용 규모(Capacity)**: VolOnly의 전액 BUIDL(`1.7408%`) 대비 추가수익 `1.0154%p`는 기존 수수료(48.86bp) 외에 양쪽 체결 명목당 평균 **3.851bp**의 추가 비용이 들면 소진된다. 관측 1시간 종가 거래대금(제곱근 시장충격 $Y=0.5\text{–}0.7$, 현물 0bp)과 표본 외 야간 L2 호가창 단일 스위프(`2026-12-08T08:33Z`)로 추정한 균등 15% 상한 전략의 손익분기 운용 규모는 각각 **`$2.81M ~ $5.51M`** 및 **`$6.19M`**(최근 11~12월 주식 거래대금 보정 사후 민감도 `$4.28M ~ $8.40M`)이며, `$10M` 기준 모형별 전체 추가 체결비용 중 `COIN` 단일 종목 비중이 `30.1%~35.1%`를 차지했다. [버퍼·실행비용·운용 규모 검수](docs/executive_summary.md#관측-호가거래량-기반-모형별-손익분기-운용-규모capacity-검수-vs-385bpdollar)
 
 ## 학회 본표본의 분리 계좌 대조군
 
@@ -31,7 +31,7 @@
 
 **버퍼가 필요한 이유**는 현물로 가격위험을 헤지했더라도 숏의 증거금을 정해진 시각에 해당 거래소 계좌에서 채워야 하기 때문이다. VolOnly에서 현금 목표 0%·2%·5%의 기간 순수익은 1.644%·2.080%·1.242%, 최대 목표증거금 부족은 통합 NAV의 3.00%·2.21%·1.93%였다. 동일 기간 전액 BUIDL 대기의 모형 수익은 1.545%였다. 버퍼를 얼마나 보유할지는 감수할 부족 위험과 포기할 이자의 교환관계로 평가한다.
 
-[학회용 수익·버퍼 결과](docs/executive_summary.md) · [편입 기준과 연구 설계](docs/research_design.md) · [원장 감사](docs/verification_audit_log.md) · [기존 개별 실험](docs/empirical_results_v1.md)
+[학회용 수익·버퍼 결과](docs/executive_summary.md) · [담보 회계분해·마진 경계](docs/collateral_accounting_and_margin_bounds.md) · [편입 기준과 연구 설계](docs/research_design.md) · [원장 감사](docs/verification_audit_log.md) · [기존 개별 실험](docs/empirical_results_v1.md)
 
 ## 디렉터리 구조
 
@@ -51,13 +51,18 @@ finda-perp-collateral/
 │   ├── empirical_results_v1.md    # 실증 결과 요약 (Carry 2×2 · Fedwire · 실측 RWA · VolCap4 · 주식 무기한)
 │   ├── verification_audit_log.md  # 코드·회계·통계 P0/P1 감사 및 수정·주장 제한 기록
 │   ├── data_contracts.md          # Zero Look-Ahead 계약 · Binance 공개 수집 경로 · 레짐 경계
+│   ├── collateral_accounting_and_margin_bounds.md  # 담보수익 회계분해 · OES 손익분기 · 격리마진 생존 경계
 │   └── collateral.md              # 국채토큰 담보 경로 · 온체인 풀 감사 · 정확 마진 상한식
 ├── src/finda_perp/
 │   ├── collateral/              # calendar.py (공식 Fedwire), ledger.py, buffer.py
 │   ├── data_sources/            # binance_crypto.py, binance_tradfi.py
-│   ├── strategies/              # arb_replication.py, carry_sim.py, equity_carry_sim.py, crowding.py
+│   ├── strategies/              # arb_replication.py, carry_sim.py, equity_carry_sim.py, common_capital.py, crowding.py
 │   ├── evaluation.py            # Newey-West HAC, Excess Sharpe, Block Bootstrap, McNemar/Fisher
 │   └── experiments/
+│       ├── common_capital_carry.py              # 15종 공통 자본 캐리 & 온레저 OES 민감도
+│       ├── common_capital_buffer_audit.py       # 공통 원장 0/2/5% 버퍼 검수
+│       ├── common_capital_execution_audit.py    # 회전율 · 3.85bp 손익분기 · 두 잔고 대응 부트스트랩
+│       ├── common_capital_capacity_audit.py     # 실측 1h 거래대금·L2 오더북 기반 AUM 운용 용량(Capacity) 검수
 │       ├── collateral_v5.py                     # Fedwire · USYC 면제 · 풀 우선 체결 · SGOV 기준선
 │       ├── carry_p0_2x2.py                      # P0 수정 캐리 레버리지 곡선 & 고정경로 2×2 분해
 │       ├── carry_robustness_and_empirical.py    # Fedwire 청산 검정 · 2026 실측 RWA APY · 5종목 강건성
@@ -75,8 +80,10 @@ finda-perp-collateral/
 │   └── runs/                    # 실행 결과 출력 (.gitignore 제외)
 └── tests/
     ├── fixtures/sample_event_driven.csv
+    ├── test_capacity_audit.py
     ├── test_carry_sim.py
     ├── test_collateral_and_calendar.py
+    ├── test_common_capital.py
     ├── test_equity_carry.py
     └── test_evaluation_and_crowding.py
 ```
@@ -99,6 +106,7 @@ pytest -v
 python -m finda_perp.experiments.common_capital_carry
 python -m finda_perp.experiments.common_capital_buffer_audit
 python -m finda_perp.experiments.common_capital_execution_audit
+python -m finda_perp.experiments.common_capital_capacity_audit
 
 # 분리 계좌·종가 재배분 및 11월 연장 검증
 python -m finda_perp.experiments.joint_carry_overlay

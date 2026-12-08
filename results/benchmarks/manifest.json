@@ -161,13 +161,19 @@
     "modules": [
       "finda_perp.experiments.common_capital_carry",
       "finda_perp.experiments.common_capital_buffer_audit",
-      "finda_perp.experiments.common_capital_execution_audit"
+      "finda_perp.experiments.common_capital_execution_audit",
+      "finda_perp.experiments.common_capital_capacity_audit"
     ],
     "valuation_window_utc": [
       "2026-05-18T20:00:00Z",
       "2026-11-20T21:00:00Z"
     ],
     "buidl_pool": "b663ca59-c7e6-4435-ae4a-28d339ce6a15",
+    "capacity_snapshot_utc": "2026-12-08T08:33:54.375593+00:00",
+    "capacity_inputs_sha256": {
+      "l2_depth_snapshot.json": "4945ef50ca1446648fb2807a6a2b88f73a9f5931a6a4b55d7e6714bb7ff91532c",
+      "close_hour_5m_share.csv": "2dfdf6bd5da787dfdc628415bbf95261cb0ad35cd59f119d07a1fdf6db0fa4f3"
+    },
     "csv_sha256": {
       "summary.csv": "484dc06e02803ba811688575ad625f46e6882af4670f45628d73590858cae219",
       "fixed_order_yield.csv": "badcb1c182112dab5c34c54a46664bbbfed7718272796f7d492bea34e1375c0c",
@@ -176,7 +182,10 @@
       "execution_audit.csv": "7d48e2a432d7e6a8edc64bd51c091f7c105f8f677a63c719942b393130b36bef",
       "paired_bootstrap.csv": "6ad27f4610fccc213e0766ba3246e31d5d3659e095a44c6c49781560acd72203",
       "paired_bootstrap_both_yield.csv": "4d2fcd2e43088989cee44ec82e249a55932082fbd8d56220725cb901079f00ec",
-      "oes_sensitivity.csv": "84ece4a0d757a07193101f6c0dc33f534e807ddeafd78e931a4f269fbeabfc50"
+      "oes_sensitivity.csv": "84ece4a0d757a07193101f6c0dc33f534e807ddeafd78e931a4f269fbeabfc50",
+      "capacity_symbol_liquidity.csv": "190911afe822e7ecc26a496c84487376bad60b92d6727b552e20d0a7d8acd810",
+      "capacity_aum_curve.csv": "77760c4663590e79b1a3f28b1c6f00be13736677761196c1e9c51e7ac856d1e8",
+      "capacity_breakeven_summary.csv": "28ff9f349a95c516ab2935de2d9553835de02d852a0ff9253742f7ac2dc68ced"
     }
   }
 }
