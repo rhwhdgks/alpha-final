@@ -98,3 +98,332 @@ def test_out_of_bracket_breakeven_returns_nan_and_window_boundary_matches_spec()
     assert np.isnan(_solve_target_aum(tr, 1.0, float("nan"), "hist_1h", books, {"SPYUSDT": 0.2}, {}, 0.0, 0.7))
     # Impossibly huge target (above hi=$5bn cost) returns NaN, not boundary
     assert np.isnan(_solve_target_aum(tr, 1.0, 1e9, "hist_1h", books, {"SPYUSDT": 0.2}, {}, 0.0, 0.7))
+
+
+def test_per_symbol_capital_cap_waterfilling_is_symmetric_and_order_independent():
+    from finda_perp.strategies.common_capital import simulate_common_capital
+
+    idx = pd.date_range("2026-06-08 18:00", periods=6, freq="h", tz="UTC")
+
+    def mk_panel(cap_val: float) -> pd.DataFrame:
+        df = pd.DataFrame(
+            {
+                "spot": 100.0,
+                "perp": 100.0,
+                "mark": 100.0,
+                "spot_value": 100.0,
+                "funding_cash_per_short_unit": 0.0,
+                "dividend_per_unit": 0.0,
+                "enter": False,
+                "exit": False,
+                "trade": True,
+                "rebalance": False,
+                "leverage": 4.0,
+                "spot_fee": 0.0,
+                "perp_fee": 0.0,
+                "mmr": 0.01,
+                "rf_h": 0.0,
+                "capital_cap": cap_val,
+            },
+            index=idx,
+        )
+        df.loc[idx[1], "enter"] = True
+        return df
+
+    # Thin equity capped at 5%, two liquid peers each capped at 60%; available spendable is 0.98 NAV (< 1.25 sum of caps).
+    # Water-filling must give THIN exactly 0.05 NAV and split remaining 0.93 NAV symmetrically (0.465 each) regardless of dict order!
+    panels_ab = {"THIN": mk_panel(0.05), "LIQ_A": mk_panel(0.60), "LIQ_B": mk_panel(0.60)}
+    panels_ba = {"LIQ_B": mk_panel(0.60), "LIQ_A": mk_panel(0.60), "THIN": mk_panel(0.05)}
+    wire = pd.Series(True, index=idx)
+    zeros = pd.Series(0.0, index=idx)
+    bk1, ord1 = simulate_common_capital(panels_ab, {"THIN", "LIQ_A", "LIQ_B"}, zeros, wire, buffer=0.02, cap=0.60)
+    bk2, ord2 = simulate_common_capital(panels_ba, {"THIN", "LIQ_A", "LIQ_B"}, zeros, wire, buffer=0.02, cap=0.60)
+
+    pd.testing.assert_frame_equal(bk1, bk2, check_like=True, atol=1e-12, rtol=1e-12)
+    enters = ord1[ord1["kind"] == "enter"].set_index("symbol")["qty"]
+    # At leverage 4 and spot=perp=100, pair unit cost = 100 + 25 = 125.
+    assert enters["THIN"] * 125.0 == pytest.approx(0.05, abs=1e-10)
+    assert enters["LIQ_A"] * 125.0 == pytest.approx(0.465, abs=1e-10)
+    assert enters["LIQ_B"] * 125.0 == pytest.approx(0.465, abs=1e-10)
+    np.testing.assert_allclose(bk1["nav"], 1.0, atol=1e-12)
+
+
+def test_rebalance_deadband_skips_minor_resize_preserves_oes_topup_and_crypto_cadence():
+    from finda_perp.strategies.common_capital import simulate_common_capital
+
+    idx = pd.date_range("2026-06-08 18:00", periods=40, freq="h", tz="UTC")
+    eq = pd.DataFrame(
+        {
+            "spot": 100.0,
+            "perp": 100.0,
+            "mark": 100.0,
+            "spot_value": 100.0,
+            "funding_cash_per_short_unit": 0.0,
+            "dividend_per_unit": 0.0,
+            "enter": False,
+            "exit": False,
+            "trade": True,
+            "rebalance": False,
+            "leverage": 4.0,
+            "spot_fee": 0.001,
+            "perp_fee": 0.001,
+            "mmr": 0.01,
+            "rf_h": 0.0,
+        },
+        index=idx,
+    )
+    eq.loc[idx[1], "enter"] = True
+    # Large +12% price move at idx[3] on a cap=0.80 position: resize delta < 20% deadband -> skipped,
+    # AND top_up gap (~0.095 NAV) exceeds 2% cash buffer so it overflows into token under OES 2% haircut!
+    eq.loc[idx[3:], ["spot", "perp", "mark", "spot_value"]] = 112.0
+    eq.loc[idx[3], "rebalance"] = True
+    # Explicit exit at idx[6] must execute unconditionally despite deadband.
+    eq.loc[idx[6], "exit"] = True
+
+    wire = pd.Series(True, index=idx)
+    zeros = pd.Series(0.0, index=idx)
+    bk_db0, ord_db0 = simulate_common_capital(
+        {"EQ": eq}, {"EQ"}, zeros, wire, buffer=0.02, cap=0.80, margin_haircut=0.02, rebalance_deadband=0.0
+    )
+    bk_db20, ord_db20 = simulate_common_capital(
+        {"EQ": eq}, {"EQ"}, zeros, wire, buffer=0.02, cap=0.80, margin_haircut=0.02, rebalance_deadband=0.20
+    )
+
+    assert "resize" in set(ord_db0["kind"])
+    assert "resize" not in set(ord_db20["kind"])
+    assert "exit" in set(ord_db20["kind"])
+    # On idx[3], deadband skipped the resize (0 fees on idx[3]), AND OES token top_up restored target 4x margin
+    # while increasing haircut_lock and posted_principal with exact NAV conservation!
+    assert bk_db20.loc[idx[3], "fees"] == pytest.approx(0.0, abs=1e-12)
+    qty = ord_db20.loc[ord_db20["kind"] == "enter", "qty"].iloc[0]
+    assert bk_db20.loc[idx[3], "margin"] == pytest.approx(qty * 112.0 / 4.0, rel=1e-9)
+    assert bk_db20.loc[idx[3], "haircut_lock"] > bk_db20.loc[idx[2], "haircut_lock"]
+    # Close-bar top_up happens at end of idx[3], so increased posted_principal begins accruing on idx[4] (no intrabar look-ahead).
+    assert bk_db20.loc[idx[4], "margin_accrual_base"] > bk_db20.loc[idx[3], "margin_accrual_base"]
+    cols = ["cash", "token", "spot_value", "margin", "haircut_lock", "unsettled", "broker", "dividends_due"]
+    np.testing.assert_allclose(bk_db20[cols].sum(axis=1), bk_db20["nav"], atol=1e-10)
+    assert bk_db20["liquidations"].sum() == 0
+
+    # Crypto cadence check (lag=0): entry fills at idx[1] -> next_resize=25. At idx[24] decision (k=25),
+    # small price drop (98) triggers DB20 skip with zero margin gap -> at fill bar idx[25], next_resize
+    # advances to 49 so a huge drop at idx[25] (decided for k=26) must wait for the 48h mark (matching DB0 cadence)!
+    btc = eq.copy()
+    btc["enter"] = False
+    btc["exit"] = False
+    btc["rebalance"] = True
+    btc[["spot", "perp", "mark", "spot_value"]] = 100.0
+    btc.loc[idx[1], "enter"] = True
+    btc.loc[idx[24], ["spot", "perp", "mark", "spot_value"]] = 98.0  # decided at t=24 for k=25 -> skipped by DB20
+    btc.loc[idx[25:], ["spot", "perp", "mark", "spot_value"]] = 60.0  # decided at t=25 for k=26 -> blocked by next_resize=49!
+    _, ord_c0 = simulate_common_capital(
+        {"BTC": btc}, set(), zeros, wire, buffer=0.02, cap=0.50, rebalance_deadband=0.20, crypto_fill_lag_bars=0
+    )
+    assert "resize" not in set(ord_c0["kind"])
+
+    # Crypto lag=1 check: entry fills at idx[2] -> next_resize=26. Skip planned at idx[25] (k=26) pops at fill bar idx[27]
+    # and advances next_resize=51; even a huge drop starting at idx[26] (which queues a resize for idx[28] before
+    # idx[27] pops) must be cancelled at idx[28] by `t < state.next_resize`!
+    btc_lag = eq.copy()
+    btc_lag["enter"] = False
+    btc_lag["exit"] = False
+    btc_lag["rebalance"] = True
+    btc_lag[["spot", "perp", "mark", "spot_value"]] = 100.0
+    btc_lag.loc[idx[1], "enter"] = True
+    btc_lag.loc[idx[25], ["spot", "perp", "mark", "spot_value"]] = 98.0
+    btc_lag.loc[idx[26:], ["spot", "perp", "mark", "spot_value"]] = 60.0
+    _, ord_c1 = simulate_common_capital(
+        {"BTC": btc_lag}, set(), zeros, wire, buffer=0.02, cap=0.50, rebalance_deadband=0.20, crypto_fill_lag_bars=1
+    )
+    assert "resize" not in set(ord_c1["kind"])
+
+    # Fedwire-holiday overlapping a NYSE close: cash margin top_up must still fire on the close bar itself.
+    eq_hol = eq.copy()
+    eq_hol["enter"] = False
+    eq_hol["exit"] = False
+    eq_hol["rebalance"] = False
+    eq_hol[["spot", "perp", "mark", "spot_value"]] = 100.0
+    eq_hol.loc[idx[1], "enter"] = True
+    eq_hol.loc[idx[3:], ["spot", "perp", "mark", "spot_value"]] = 104.0
+    eq_hol.loc[idx[3], "rebalance"] = True
+    wire_hol = wire.copy()
+    wire_hol.loc[idx[3]] = False  # Fedwire closed on NYSE close bar idx[3]
+    bk_hol, _ = simulate_common_capital({"EQ": eq_hol}, {"EQ"}, zeros, wire_hol, buffer=0.02, cap=0.40)
+    qty_h = bk_hol.loc[idx[1], "spot_value"] / 100.0
+    # Cash buffer immediately covers the 4% mark-rise margin top-up at idx[3] even though wire is closed!
+    assert bk_hol.loc[idx[3], "margin"] == pytest.approx(qty_h * 104.0 / 4.0, rel=1e-9)
+
+
+def test_build_causal_liquidity_caps_strict_causality_holiday_and_early_close():
+    from finda_perp.experiments.common_capital_liquidity_cap import build_causal_liquidity_caps
+
+    # Build hourly clock covering 2026-05-11 .. 2026-05-27 (spans Memorial Day 2026-05-25 NYSE holiday)
+    st_idx = pd.date_range("2026-05-11 00:00", "2026-05-27 23:00", freq="h", tz="UTC")
+    bar_qvol = pd.Series(10_000_000.0, index=st_idx)
+    # Set Thu 2026-05-21 = 10M, Fri 2026-05-22 = 20M, and Memorial Day 2026-05-25 (holiday!) = 1.0.
+    # For lookback_sessions=2: valid prior NYSE sessions before Tue 2026-05-26 are [Thu=10M, Fri=20M] -> median 15M.
+    # If Memorial Day (1.0) were erroneously included, [Fri=20M, Mon=1.0] would give median 10.0000005M != 15M!
+    bar_qvol.loc[pd.Timestamp("2026-05-22 19:00", tz="UTC")] = 20_000_000.0
+    bar_qvol.loc[pd.Timestamp("2026-05-25 19:00", tz="UTC")] = 1.0
+
+    # Test strict causality at exact decision boundaries:
+    # - Equity decision at t_tue (2026-05-26 19:00 UTC) must NOT see t_tue bar (closes at 20:00 UTC).
+    # - Crypto decision for bar t_tue is recorded at t_tue - 1ms (`common_capital.py`), so mutating
+    #   bar `t_tue - 1h` (whose available_at is `t_tue > t_tue - 1ms`) must NOT leak into `caps["BTCUSDT"].loc[t_tue]`!
+    t_tue = pd.Timestamp("2026-05-26 19:00", tz="UTC")
+    t_prev_h = t_tue - pd.Timedelta(hours=1)
+    bar_qvol_base = bar_qvol.copy()
+    bar_qvol_eq_mut = bar_qvol.copy()
+    bar_qvol_eq_mut.loc[t_tue:] = 999_000_000.0
+    bar_qvol_cr_mut = bar_qvol.copy()
+    bar_qvol_cr_mut.loc[t_prev_h:] = 999_000_000.0
+
+    panel_idx = pd.date_range("2026-05-21 00:00", "2026-05-27 23:00", freq="h", tz="UTC")
+    panel = pd.DataFrame({"leverage": 4.0}, index=panel_idx)
+    st_base = pd.DataFrame({"qvol": bar_qvol_base, "vol_1h": 0.005})
+    st_eq_mut = pd.DataFrame({"qvol": bar_qvol_eq_mut, "vol_1h": 0.005})
+    st_cr_mut = pd.DataFrame({"qvol": bar_qvol_cr_mut, "vol_1h": 0.005})
+
+    caps_base = build_causal_liquidity_caps(
+        {"TEST": panel, "BTCUSDT": panel},
+        {"TEST"},
+        {"TESTUSDT": st_base, "BTCUSDT": st_base},
+        target_aum_usd=10e6,
+        pov_limit=0.15,
+        max_cap=0.50,
+        lookback_sessions=2,
+        min_sessions=2,
+    )
+    caps_eq_mut = build_causal_liquidity_caps(
+        {"TEST": panel},
+        {"TEST"},
+        {"TESTUSDT": st_eq_mut},
+        target_aum_usd=10e6,
+        pov_limit=0.15,
+        max_cap=0.50,
+        lookback_sessions=2,
+        min_sessions=2,
+    )
+    caps_cr_mut = build_causal_liquidity_caps(
+        {"BTCUSDT": panel},
+        set(),
+        {"BTCUSDT": st_cr_mut},
+        target_aum_usd=10e6,
+        pov_limit=0.15,
+        max_cap=0.50,
+        lookback_sessions=2,
+        min_sessions=2,
+    )
+
+    # Equity strict causality + exact Memorial Day exclusion ([10M, 20M] -> median 15M -> cap 0.28125)
+    pd.testing.assert_series_equal(caps_base["TEST"].loc[:t_tue], caps_eq_mut["TEST"].loc[:t_tue])
+    assert caps_base["TEST"].loc[t_tue] == pytest.approx(0.15 * 15e6 * 1.25 / 10e6, abs=1e-12)
+    # Right after t_tue completes (at t_tue + 1h), 2-session window becomes [20M, 999M] -> capped at max_cap=0.50
+    assert caps_eq_mut["TEST"].loc[t_tue + pd.Timedelta(hours=1)] == pytest.approx(0.50, abs=1e-12)
+
+    # Crypto strict k - 1ms causality with strictly DECREASING qvol: replacing the latest (smallest) element
+    # with 999M moves it from rank 1 to rank N, strictly shifting the rolling median up! Thus reverting
+    # `idx - 1ms` -> `idx` strictly changes `cr_mut.loc[t_tue]` and immediately fails this test!
+    cr_qvol_base = pd.Series(np.linspace(25_000_000.0, 5_000_000.0, len(st_idx)), index=st_idx)
+    cr_qvol_mut = cr_qvol_base.copy()
+    cr_qvol_mut.loc[t_prev_h:] = 999_000_000.0
+    cr_base = build_causal_liquidity_caps(
+        {"BTCUSDT": panel},
+        set(),
+        {"BTCUSDT": pd.DataFrame({"qvol": cr_qvol_base, "vol_1h": 0.005})},
+        target_aum_usd=10e6,
+        pov_limit=0.15,
+        max_cap=0.80,
+        lookback_sessions=2,
+        min_sessions=2,
+    )["BTCUSDT"]
+    cr_mut = build_causal_liquidity_caps(
+        {"BTCUSDT": panel},
+        set(),
+        {"BTCUSDT": pd.DataFrame({"qvol": cr_qvol_mut, "vol_1h": 0.005})},
+        target_aum_usd=10e6,
+        pov_limit=0.15,
+        max_cap=0.80,
+        lookback_sessions=2,
+        min_sessions=2,
+    )["BTCUSDT"]
+    # Mutating `t_tue - 1h` (available_at = t_tue > decision_ts = t_tue - 1ms) leaves `loc[:t_tue]` identical,
+    # while entering cleanly on the very next bar `t_tue + 1h` (where median strictly rises)!
+    pd.testing.assert_series_equal(cr_base.loc[:t_tue], cr_mut.loc[:t_tue])
+    assert cr_mut.loc[t_tue + pd.Timedelta(hours=1)] > cr_base.loc[t_tue + pd.Timedelta(hours=1)]
+
+    # Stale-window / truncated-file guard: missing or truncated/dropped rows must raise ValueError!
+    stale_qvol = bar_qvol_base.loc[:"2026-05-19"]
+    with pytest.raises(ValueError, match="Volume stats|Missing causal trailing volume warm-up"):
+        build_causal_liquidity_caps(
+            {"TEST": panel},
+            {"TEST"},
+            {"TESTUSDT": pd.DataFrame({"qvol": stale_qvol, "vol_1h": 0.005})},
+            target_aum_usd=10e6,
+            pov_limit=0.15,
+            max_cap=0.50,
+            lookback_sessions=2,
+            min_sessions=2,
+        )
+    # Dropped crypto rows beyond 48h window must also raise ValueError!
+    with pytest.raises(ValueError, match="Volume stats|Missing causal trailing volume warm-up"):
+        build_causal_liquidity_caps(
+            {"BTCUSDT": panel},
+            set(),
+            {"BTCUSDT": pd.DataFrame({"qvol": cr_qvol_base.loc[:"2026-05-20"], "vol_1h": 0.005})},
+            target_aum_usd=10e6,
+            pov_limit=0.15,
+            max_cap=0.50,
+            lookback_sessions=2,
+            min_sessions=2,
+        )
+
+    # Early-close & EST check: Nov 26 is Thanksgiving (closed), Nov 27 closes at 13:00 EST -> close bar opens 17:00 UTC!
+    nov_idx = pd.date_range("2026-11-20 00:00", "2026-11-30 23:00", freq="h", tz="UTC")
+    nov_qvol = pd.Series(10_000_000.0, index=nov_idx)
+    nov_qvol.loc[pd.Timestamp("2026-11-27 17:00", tz="UTC")] = 30_000_000.0  # exact early-close hour (12:00-13:00 EST)
+    nov_qvol.loc[pd.Timestamp("2026-11-27 20:00", tz="UTC")] = 1.0  # after-hours 15:00 EST must be ignored!
+    nov_panel = pd.DataFrame({"leverage": 4.0}, index=pd.date_range("2026-11-25 00:00", "2026-11-30 23:00", freq="h", tz="UTC"))
+    nov_caps = build_causal_liquidity_caps(
+        {"TEST": nov_panel},
+        {"TEST"},
+        {"TESTUSDT": pd.DataFrame({"qvol": nov_qvol, "vol_1h": 0.005})},
+        target_aum_usd=10e6,
+        pov_limit=0.15,
+        max_cap=0.80,
+        lookback_sessions=2,
+        min_sessions=2,
+    )["TEST"]
+    # On Mon 2026-11-30 20:00 UTC (15:00 EST), prior 2 NYSE sessions are Wed Nov 25 (10M) & Fri Nov 27 early-close (30M) -> median 20M -> cap 0.375
+    assert nov_caps.loc[pd.Timestamp("2026-11-30 20:00", tz="UTC")] == pytest.approx(0.15 * 20e6 * 1.25 / 10e6, abs=1e-12)
+
+
+def test_prospective_oos_mode_runs_frozen_4_cells_with_flat_start_and_separate_outputs(tmp_path, monkeypatch):
+    import finda_perp.experiments.common_capital_liquidity_cap as mod
+
+    # Verify prospective mode runs cleanly on a short 5-session window (NOT hardcoded to 131 May-Nov closes!),
+    # starts flat at eval_start_ts (no pre-start equity entries), runs ONLY the 4 frozen 2x2 designs,
+    # saves POV quantiles, and writes to `oos_*` without touching historical CSVs!
+    eval_start = pd.Timestamp("2026-11-12 21:00:00+00:00")
+    end_close = pd.Timestamp("2026-11-20 21:00:00+00:00")
+    # Copy required read-only lookup CSVs into tmp_path
+    hist_marker = tmp_path / "liquidity_cap_ablation_summary.csv"
+    hist_marker.write_text("HISTORICAL_UNTOUCHED\n")
+    (tmp_path / "capacity_symbol_liquidity.csv").write_text(
+        (mod.OUT / "capacity_symbol_liquidity.csv").read_text()
+    )
+    oos_df = mod.run(tmp_path, mod.CAP_RAW, end_ts_arg=end_close, eval_start_ts=eval_start)
+    assert list(oos_df["design"]) == [
+        "Baseline_Uniform15_DB0",
+        "LiqCap15_DB0",
+        "Uniform15_DB20",
+        "LiqCap15_DB20",
+    ]
+    assert {"p50_1h_pov_10m_pct", "p90_1h_pov_10m_pct", "max_1h_pov_10m_pct"}.issubset(oos_df.columns)
+    assert (tmp_path / "oos_liquidity_cap_ablation_summary.csv").exists()
+    assert (tmp_path / "oos_liquidity_cap_ablation_capacity.csv").exists()
+    assert hist_marker.read_text() == "HISTORICAL_UNTOUCHED\n"
+    # Guard against partial OOS bounds or empty prefix overwriting historical CSVs
+    with pytest.raises(ValueError, match="requires both eval_start_ts and end_ts_arg"):
+        mod.run(tmp_path, mod.CAP_RAW, end_ts_arg=end_close)
+    with pytest.raises(ValueError, match="non-empty output_prefix"):
+        mod.run(tmp_path, mod.CAP_RAW, end_ts_arg=end_close, eval_start_ts=eval_start, output_prefix="")

@@ -162,7 +162,8 @@
       "finda_perp.experiments.common_capital_carry",
       "finda_perp.experiments.common_capital_buffer_audit",
       "finda_perp.experiments.common_capital_execution_audit",
-      "finda_perp.experiments.common_capital_capacity_audit"
+      "finda_perp.experiments.common_capital_capacity_audit",
+      "finda_perp.experiments.common_capital_liquidity_cap"
     ],
     "valuation_window_utc": [
       "2026-05-18T20:00:00Z",
@@ -170,22 +171,58 @@
     ],
     "buidl_pool": "b663ca59-c7e6-4435-ae4a-28d339ce6a15",
     "capacity_snapshot_utc": "2026-12-08T08:33:54.375593+00:00",
+    "prospective_oos_protocol": {
+      "freeze_date_utc": "2026-12-08",
+      "bridge_warmup_window_nyse": [
+        "2026-11-21",
+        "2026-12-08"
+      ],
+      "prospective_eval_window_nyse": [
+        "2026-12-09",
+        "2026-12-31"
+      ],
+      "starting_state": "no_positions_2pct_cash_98pct_token_nav_1_at_2026-12-08_close_with_terminal_closeout_on_2026-12-31",
+      "frozen_2x2_designs": [
+        "Baseline_Uniform15_DB0",
+        "LiqCap15_DB0",
+        "Uniform15_DB20",
+        "LiqCap15_DB20"
+      ],
+      "parameters": {
+        "strategy": "VolOnly",
+        "universe": "15_symbols_ex_SOXL",
+        "buffer": 0.02,
+        "max_cap": 0.15,
+        "pov_limit_theta": 0.15,
+        "reference_aum_w0_usd": 10000000.0,
+        "rebalance_deadband_delta": 0.2,
+        "equity_lookback_nyse_sessions": 20,
+        "crypto_lookback_hours": 480
+      },
+      "primary_evaluation": [
+        "paired_5session_circular_block_bootstrap_between_designs",
+        "realized_both_leg_turnover_and_1h_pov_distribution",
+        "hist_1h_sqrt_Y07_and_l2_sweep_net_excess_return_at_5M_and_10M"
+      ]
+    },
     "capacity_inputs_sha256": {
-      "l2_depth_snapshot.json": "4945ef50ca1446648fb2807a6a2b88f73a9f5931a6a4b55d7e6714bb7ff91532c",
+      "l2_depth_snapshot.json": "4945ef50ca1446648fb2807a62b88f73a9f5931a6a4b55d7e6714bb7ff91532c",
       "close_hour_5m_share.csv": "2dfdf6bd5da787dfdc628415bbf95261cb0ad35cd59f119d07a1fdf6db0fa4f3"
     },
     "csv_sha256": {
-      "summary.csv": "484dc06e02803ba811688575ad625f46e6882af4670f45628d73590858cae219",
-      "fixed_order_yield.csv": "badcb1c182112dab5c34c54a46664bbbfed7718272796f7d492bea34e1375c0c",
-      "session_nav.csv": "c4561d048eeed0b0ef7b5024249b106e5b327c1b04854d6aa99313cf68ed6023",
-      "volonly_idle_only_buffer_audit.csv": "8709b846e3caec6c53785da552c8d732eaf024aafc083fe0b02428384030b704",
-      "execution_audit.csv": "7d48e2a432d7e6a8edc64bd51c091f7c105f8f677a63c719942b393130b36bef",
+      "summary.csv": "d35abc71f91920760bda1ff13eaeb138975b538940a808f7305ac387ef17ea74",
+      "fixed_order_yield.csv": "0f81e2f9f66bdc2aef1235c2ad383c36ef221a93e0edf71c0fdec67c83324d48",
+      "session_nav.csv": "950aa40018c724b3dc37738d19e19d9bc4ae36cabe929c93111cadb52bf66c49",
+      "volonly_idle_only_buffer_audit.csv": "9ab19d90842dec938924a32690896e0dc16f74da82335ff6d1874cf17285e75d",
+      "execution_audit.csv": "627459fa81dc638667605f79b03b74d01e13735cf7b0c9de8d1b41730b7d8f5d",
       "paired_bootstrap.csv": "6ad27f4610fccc213e0766ba3246e31d5d3659e095a44c6c49781560acd72203",
-      "paired_bootstrap_both_yield.csv": "4d2fcd2e43088989cee44ec82e249a55932082fbd8d56220725cb901079f00ec",
-      "oes_sensitivity.csv": "84ece4a0d757a07193101f6c0dc33f534e807ddeafd78e931a4f269fbeabfc50",
-      "capacity_symbol_liquidity.csv": "190911afe822e7ecc26a496c84487376bad60b92d6727b552e20d0a7d8acd810",
-      "capacity_aum_curve.csv": "77760c4663590e79b1a3f28b1c6f00be13736677761196c1e9c51e7ac856d1e8",
-      "capacity_breakeven_summary.csv": "28ff9f349a95c516ab2935de2d9553835de02d852a0ff9253742f7ac2dc68ced"
+      "paired_bootstrap_both_yield.csv": "9e830177385e87e6a8f469c033584ff393cc7a9665f68a2313d3dd72e84d4f47",
+      "oes_sensitivity.csv": "813c321a162965f9d7e89de8505daa714b99a8da8e7848261510cad13b840378",
+      "capacity_symbol_liquidity.csv": "839116741974b2856955969bda9e609e77bbbf9a6e898beb67da27483e6b609a",
+      "capacity_aum_curve.csv": "0b4cfa79d8b1b475374a0f9d6565fdec676f1f2a5f1c340ce09a4edc106110c5",
+      "capacity_breakeven_summary.csv": "d0259724c4e6f3a0c71fa55ec5cb5b8d5e906946c5a4f8632c284cb157a88035",
+      "liquidity_cap_ablation_summary.csv": "fa9891346de08a779cd55526cdc055eb4a89285e9d159e595f7bec3cd689b4c5",
+      "liquidity_cap_ablation_capacity.csv": "61b1276961fe6e5037d5e2de24302bbf02311ee66a3855939d2d38873135997c"
     }
   }
 }

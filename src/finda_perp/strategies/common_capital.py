@@ -69,7 +69,7 @@ class _Treasury:
             self.cash = min(liquid, self.buffer * nav)
             self.token = liquid - self.cash
 
-    def plan(self, eligible, exits, prices, fee, leverage, wire, cap, scale, reserved=0.0):
+    def plan(self, eligible, exits, prices, fee, leverage, wire, cap, scale, reserved=0.0, rebalance_deadband=0.0):
         """Choose quantities once. Unfilled sales and future cash flows cannot finance buys."""
         spot, perp, mark = prices
         nav = self.nav(spot, perp)
@@ -80,15 +80,36 @@ class _Treasury:
         fee_unit = fee[0] * spot + fee[1] * perp
         planned = np.full(len(spot), np.nan)
         planned[exits] = 0
+        cap_vec = np.broadcast_to(np.asarray(cap, dtype=float), len(spot))
         if wire and eligible.any():
             held = (self.spot * spot + effective)[eligible].sum()
-            budget = min(cap * nav, (spendable + held) / eligible.sum()) * scale[eligible]
+            cap_elig = np.maximum(0.0, cap_vec[eligible]) * nav
+            # Exact symmetric water-filling across eligible names up to per-symbol caps (order-independent).
+            rem_mask = np.ones(len(cap_elig), dtype=bool)
+            budget = np.zeros(len(cap_elig), dtype=float)
+            rem_pool = spendable + held
+            while rem_mask.any() and rem_pool > 1e-15:
+                share = rem_pool / rem_mask.sum()
+                capped = rem_mask & (cap_elig <= share + 1e-15)
+                if capped.any():
+                    budget[capped] = cap_elig[capped]
+                    rem_pool -= cap_elig[capped].sum()
+                    rem_mask[capped] = False
+                else:
+                    budget[rem_mask] = share
+                    break
+            budget = budget * scale[eligible]
             old = self.short[eligible]
             increasing = budget >= old * pair_unit[eligible]
             signed_fee = np.where(increasing, fee_unit[eligible], -fee_unit[eligible])
             planned[eligible] = np.maximum(
                 0, (budget + old * signed_fee) / (pair_unit[eligible] + signed_fee)
             )
+            if rebalance_deadband > 0.0:
+                # Skip minor resizes on existing open positions; entries/exits are never skipped.
+                open_resize = eligible & (self.short > 0.0) & np.isfinite(planned)
+                rel_diff = np.where(open_resize, np.abs(planned - self.short) / np.maximum(self.short, 1e-18), np.inf)
+                planned[open_resize & (rel_diff < rebalance_deadband)] = np.nan
 
         # A US equity sale cannot pay today's margin. Reserve unsettled proceeds
         # explicitly even when reducing a pair. Simultaneous increases share
@@ -284,12 +305,30 @@ class _Treasury:
 
     def top_up(self, active, mark, leverage, wire, t, flow):
         gap = np.where(active, np.maximum(0.0, self.short * mark / leverage - self.perp_equity(mark)), 0.0)
-        if gap.sum() > 0:
-            transfer = gap * min(1.0, self.liquid(wire) / gap.sum())
-            self.spend(transfer.sum(), wire)
-            self.deposit += transfer
-            self.next_resize[(gap > 0) & (gap - transfer < 1e-12)] = t + 24
-            flow["margin_shortfall"] += (gap - transfer).sum()
+        tot_gap = float(gap.sum())
+        if tot_gap <= 0.0:
+            return
+        # Use free cash first (0% haircut, non-yield-bearing cash rescue); only overflow draws
+        # from yield-bearing token collateral when Fedwire is open, applying exact OES haircut & principal.
+        cash_frac = min(1.0, self.cash / tot_gap)
+        cash_take = gap * cash_frac
+        self.cash -= float(cash_take.sum())
+        self.deposit += cash_take
+        rem_gap = gap - cash_take
+        eff_tok = np.zeros_like(gap)
+        if wire and rem_gap.sum() > 1e-15 and self.token > 0.0:
+            gross_need = rem_gap / (1.0 - self.haircut)
+            tok_frac = min(1.0, self.token / float(gross_need.sum()))
+            g_used = gross_need * tok_frac
+            self.token -= float(g_used.sum())
+            eff_tok = g_used * (1.0 - self.haircut)
+            self.deposit += eff_tok
+            self.haircut_lock += g_used - eff_tok
+            self.posted_principal += g_used
+        covered = cash_take + eff_tok
+        shortfall = np.maximum(0.0, gap - covered)
+        self.next_resize[(gap > 0) & (shortfall < 1e-12)] = t + 24
+        flow["margin_shortfall"] += float(shortfall.sum())
 
 
 def simulate_common_capital(
@@ -305,6 +344,7 @@ def simulate_common_capital(
     margin_yield_equities: bool = True,
     custody_fee_hourly: float = 0.0,
     crypto_fill_lag_bars: int = 0,
+    rebalance_deadband: float = 0.0,
 ):
     """Start with NAV=1. Hourly output is end-of-bar, indexed by bar start (UTC).
 
@@ -316,8 +356,8 @@ def simulate_common_capital(
     """
     if not panels or not 0 <= buffer < 1 or not 0 < cap <= 1:
         raise ValueError("Invalid common treasury parameters")
-    if not 0 <= margin_haircut < 1 or custody_fee_hourly < 0 or crypto_fill_lag_bars < 0:
-        raise ValueError("Invalid OES or latency parameters")
+    if not 0 <= margin_haircut < 1 or custody_fee_hourly < 0 or crypto_fill_lag_bars < 0 or not 0 <= rebalance_deadband < 1:
+        raise ValueError("Invalid OES, latency, or deadband parameters")
     symbols = sorted(panels)
     index = panels[symbols[0]].index
     if (
@@ -403,6 +443,9 @@ def simulate_common_capital(
     scale = np.column_stack([panels[s].get("deployment_scale", pd.Series(1.0, index=index)) for s in symbols])
     if not (np.isfinite(scale) & (scale > 0) & (scale <= 1)).all():
         raise ValueError("Invalid exposure scale")
+    cap_grid = np.column_stack([panels[s].get("capital_cap", pd.Series(float(cap), index=index)) for s in symbols])
+    if not (np.isfinite(cap_grid) & (cap_grid >= 0) & (cap_grid <= 1)).all():
+        raise ValueError("Invalid per-symbol capital cap")
     div = column("dividend_per_unit")
     rates_raw = token_hourly.to_numpy(dtype=float)
     rates = rates_raw - float(custody_fee_hourly)
@@ -418,9 +461,10 @@ def simulate_common_capital(
         raise ValueError("Mismatched risk-free paths")
 
     # Queue for crypto plans supporting 0-bar (bar t+1 open) or +1h lag (bar t+2 open)
+    no_skip = np.zeros(len(symbols), dtype=bool)
     crypto_queue: deque = deque()
     for _ in range(crypto_fill_lag_bars + 1):
-        crypto_queue.append((empty.copy(), 0.0, np.zeros(len(symbols)), index[0]))
+        crypto_queue.append((empty.copy(), 0.0, np.zeros(len(symbols)), index[0], no_skip.copy()))
 
     for t, now in enumerate(index):
         end = now + one_hour
@@ -454,8 +498,13 @@ def simulate_common_capital(
         failed |= state.liquidate(mo[t], mmr[t], t, now, close, False, flow)
         failed |= book_events(t, False, now, close, flow)
 
-        crypto_plan, cash_floor_crypto, crypto_claims, plan_decision_ts = crypto_queue.popleft()
-        crypto_plan[failed | (state.spot > state.short) | ((state.short == 0) & (t < state.next_entry))] = np.nan
+        crypto_plan, cash_floor_crypto, crypto_claims, plan_decision_ts, crypto_db_skip = crypto_queue.popleft()
+        crypto_plan[
+            failed
+            | (state.spot > state.short)
+            | ((state.short == 0) & (t < state.next_entry))
+            | ((state.short > 0) & (crypto_plan > 0) & (t < state.next_resize))
+        ] = np.nan
         rej_crypto = state.execute(
             crypto_plan,
             (spot[t], perp[t], mo[t]),
@@ -478,7 +527,14 @@ def simulate_common_capital(
         # Margin rescues have access to the cash buffer even when token transfer is shut.
         # Exclude symbols already topped up on rejection in this bar to avoid double-counting shortfall.
         due = (t >= state.next_resize) & (state.short > 0) & ~rej_crypto
-        state.top_up(due & ((eq & ~close) | (~eq & ~wire & resize[t])), mo[t], lev[t], wire, t, flow)
+        active_crypto_skip = due & crypto_db_skip & ~failed
+        no_gap_crypto_skip = active_crypto_skip & (
+            state.short * mo[t] / lev[t] <= state.perp_equity(mo[t]) + 1e-12
+        )
+        state.top_up(due & ((eq & ~close) | (~eq & ~wire & resize[t]) | active_crypto_skip), mo[t], lev[t], wire, t, flow)
+        # Preserve DB0's 24h crypto rebalance cadence when deadband skipped an open resize with zero margin gap.
+        if no_gap_crypto_skip.any():
+            state.next_resize[no_gap_crypto_skip] = t + intervals[no_gap_crypto_skip]
 
         # Auction orders: prior official spot and opening derivatives quotes are observable.
         prices = (
@@ -491,7 +547,10 @@ def simulate_common_capital(
         buy = close & ~blocked & ~sells & (((state.short == 0) & enters[t]) | ((state.short > 0) & resize[t]))
         if t == len(index) - 1:
             buy[:] = sells[:] = False
-        equity_plan, reserved = state.plan(buy, sells, prices, fees, lev[t], wire, cap, scale[t])
+        equity_plan, reserved = state.plan(
+            buy, sells, prices, fees, lev[t], wire, cap_grid[t], scale[t], rebalance_deadband=rebalance_deadband
+        )
+        skipped_eq_resize = wire & buy & (state.short > 0) & ~np.isfinite(equity_plan)
         equity_floor = buffer * state.nav(prices[0], prices[1])
 
         failed_late = book_events(t, True, now, close, flow)
@@ -554,11 +613,27 @@ def simulate_common_capital(
                 )
             )
             next_plan, next_claims = state.plan(
-                buy, sells, prices, (sf[k], pf[k]), lev[k], wire_flags[k], cap, scale[k], reserved.sum()
+                buy,
+                sells,
+                prices,
+                (sf[k], pf[k]),
+                lev[k],
+                wire_flags[k],
+                cap_grid[k],
+                scale[k],
+                reserved.sum(),
+                rebalance_deadband=rebalance_deadband,
+            )
+            skipped_next_crypto = (
+                wire_flags[k] & buy & (state.short > 0) & ~np.isfinite(next_plan)
+                if rebalance_deadband > 0.0
+                else no_skip.copy()
             )
             next_floor = buffer * state.nav(prices[0], prices[1])
             # Binance 1h kline closes at end - 1ms (strictly before next bar open at `end`).
-            crypto_queue.append((next_plan, next_floor, next_claims, end - datetime.timedelta(milliseconds=1)))
+            crypto_queue.append(
+                (next_plan, next_floor, next_claims, end - datetime.timedelta(milliseconds=1), skipped_next_crypto)
+            )
 
         for i in np.flatnonzero(eq & (div[t] > 0) & (state.spot > 0)):
             amount = state.spot[i] * div[t, i]
@@ -580,9 +655,15 @@ def simulate_common_capital(
             equity_floor,
             reserved,
         )
-        # Rescue & record margin shortfall on any open equity short whose close resize was rejected
-        if (rej_eq & (state.short > 0)).any():
-            state.top_up(rej_eq & (state.short > 0), mark[t], lev[t], wire, t, flow)
+        # Rescue & record margin shortfall on any open equity short whose close resize was rejected,
+        # blocked by a Fedwire holiday overlapping a NYSE close, or intentionally skipped by rebalance_deadband.
+        need_eq_topup = (
+            rej_eq
+            | (~wire & close & resize[t])
+            | (skipped_eq_resize if rebalance_deadband > 0.0 else False)
+        ) & (state.short > 0)
+        if need_eq_topup.any():
+            state.top_up(need_eq_topup, mark[t], lev[t], wire, t, flow)
 
         if t == len(index) - 1:
             if np.any(eq & (state.spot > 0) & ~close):
