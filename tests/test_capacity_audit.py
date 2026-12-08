@@ -513,3 +513,66 @@ def test_exit_hysteresis_variants_and_prospective_oos_mode(tmp_path):
     assert adj.loc[c_idx[0]] == pytest.approx(1.0, abs=1e-12)
     assert adj.loc[c_idx[1]] == pytest.approx(1.0 - 1e-5, abs=1e-12)
     assert adj.loc[c_idx[2]] == pytest.approx(1.0 - 3e-5, abs=1e-12)
+
+
+def test_theory_switching_causality_settlement_and_bellman() -> None:
+    """Verify DTCC T+1 calendar, strict causality of equity cost & OU estimates, and Bellman solver properties."""
+    from finda_perp.experiments import common_capital_theory_switching as th
+
+    # 1. Exact DTCC regular-way T+1 settlement days (NYSE open vs bank holiday / weekend / DST)
+    assert th.equity_t_plus_1_calendar_days(pd.Timestamp("2026-06-16 20:00Z")) == 1  # Tue -> Wed
+    assert th.equity_t_plus_1_calendar_days(pd.Timestamp("2026-06-19 20:00Z")) == 3  # Fri -> Mon
+    assert th.equity_t_plus_1_calendar_days(pd.Timestamp("2026-10-09 20:00Z")) == 4  # Fri before Columbus Day -> Tue 10/13
+    assert th.equity_t_plus_1_calendar_days(pd.Timestamp("2026-11-10 21:00Z")) == 2  # Tue before Veterans Day -> Thu 11/12
+
+    # 2. Bellman solver symmetry, monotonicity, and widening with higher switching cost
+    xg1, G1, xin1, xout1 = th.solve_bellman_5session(kappa=48.0, sigma=0.68, c_in=0.0005, c_out=0.0005, r_disc=0.035, dt=7.0 / 365.0)
+    xg2, G2, xin2, xout2 = th.solve_bellman_5session(kappa=48.0, sigma=0.68, c_in=0.0012, c_out=0.0012, r_disc=0.035, dt=7.0 / 365.0)
+    assert np.all(np.diff(G1) > 0.0)
+    assert xin1 == pytest.approx(-xout1, abs=1e-9)
+    assert xin2 > xin1 > 0.0
+    assert xout2 < xout1 < 0.0
+    # Asymmetric T+1 exit drag widens exit magnitude strictly more than entry magnitude
+    _, _, xin_a, xout_a = th.solve_bellman_5session(kappa=48.0, sigma=0.68, c_in=0.0010, c_out=0.0013, r_disc=0.035, dt=7.0 / 365.0)
+    assert abs(xout_a) > abs(xin_a)
+
+    # 3. Strict causality of causal equity cost & expanding-window OU (mutating future bars cannot affect past)
+    idx = pd.date_range("2026-05-18 00:00Z", "2026-07-10 23:00Z", freq="h")
+    is_c = (idx.tz_convert("America/New_York").dayofweek < 5) & (idx.tz_convert("America/New_York").hour == 15)
+    panel = pd.DataFrame(
+        {"is_us_close": is_c, "leverage": 4.0},
+        index=idx,
+    )
+    rng = np.random.default_rng(7)
+    raw_bar = pd.DataFrame(
+        {"qvol": rng.uniform(5e6, 20e6, len(idx)), "vol_1h": rng.uniform(0.002, 0.008, len(idx))},
+        index=idx,
+    )
+    raw_bar_mut = raw_bar.copy()
+    cut = pd.Timestamp("2026-06-25 19:00Z")
+    raw_bar_mut.loc[cut:, "qvol"] = 1e3
+    raw_bar_mut.loc[cut:, "vol_1h"] = 0.50
+
+    cap_s = pd.Series(0.15, index=idx)
+    rb = pd.Series(0.035, index=idx)
+    cin1, cout1 = th.build_causal_equity_cost_series({"AAA": panel}, {"AAA"}, {"AAAUSDT": raw_bar}, {"AAA": cap_s}, rb)
+    cin2, cout2 = th.build_causal_equity_cost_series({"AAA": panel}, {"AAA"}, {"AAAUSDT": raw_bar_mut}, {"AAA": cap_s}, rb)
+    pd.testing.assert_series_equal(cin1["AAA"].loc[:cut], cin2["AAA"].loc[:cut])
+    pd.testing.assert_series_equal(cout1["AAA"].loc[:cut], cout2["AAA"].loc[:cut])
+    # Strictly after cut + 1 day, mutation MUST take effect
+    assert cin2["AAA"].loc[pd.Timestamp("2026-07-08 19:00Z")] > cin1["AAA"].loc[pd.Timestamp("2026-07-08 19:00Z")]
+
+    # OU causality check: mutating fr_regular at >= cut cannot change OU estimates at <= cut
+    eq_raw_base = {}
+    eq_raw_mut = {}
+    for sym in ["A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10"]:
+        fr = pd.Series(rng.normal(0.0001, 0.0004, len(idx)), index=idx)
+        df_b = pd.DataFrame({"is_us_close": is_c, "fr_regular": fr}, index=idx)
+        df_m = df_b.copy()
+        df_m.loc[cut:, "fr_regular"] = -0.05
+        eq_raw_base[sym] = df_b
+        eq_raw_mut[sym] = df_m
+    closes = idx[is_c]
+    ou1, _, _ = th.build_causal_ou_estimates(eq_raw_base, set(eq_raw_base), rb, closes, min_pairs=20)
+    ou2, _, _ = th.build_causal_ou_estimates(eq_raw_mut, set(eq_raw_mut), rb, closes, min_pairs=20)
+    pd.testing.assert_frame_equal(ou1.loc[:cut], ou2.loc[:cut])
