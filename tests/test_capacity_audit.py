@@ -427,3 +427,89 @@ def test_prospective_oos_mode_runs_frozen_4_cells_with_flat_start_and_separate_o
         mod.run(tmp_path, mod.CAP_RAW, end_ts_arg=end_close)
     with pytest.raises(ValueError, match="non-empty output_prefix"):
         mod.run(tmp_path, mod.CAP_RAW, end_ts_arg=end_close, eval_start_ts=eval_start, output_prefix="")
+
+
+def test_exit_hysteresis_variants_and_prospective_oos_mode(tmp_path):
+    import finda_perp.experiments.common_capital_exit_hysteresis as ex_mod
+    from finda_perp.strategies.arb_replication import FEE_TIERS, HOURS_PER_YEAR, KAPPA_ANN, compute_rho
+
+    # 1. Crypto symmetric exit threshold check (`rho <= -c_in` vs `rho <= 0`)
+    idx = pd.date_range("2026-06-08 00:00", periods=5, freq="h", tz="UTC")
+    sf, pf = FEE_TIERS["low"]
+    c_in = KAPPA_ANN * 2.0 * (sf + pf)
+    # Construct spot/perp prices giving rho > +c_in at t=0, -0.5*c_in at t=1 (inside band!), and -1.5*c_in at t=2 (below -c_in!)
+    rf_ann = 0.04
+    # rho = KAPPA_ANN * (perp - spot) / perp + sign(IOTA - rf)*GAMMA - rf; adjust spot for desired rho
+    from finda_perp.strategies.arb_replication import GAMMA_ANN, IOTA_ANN
+
+    const_term = np.sign(IOTA_ANN - rf_ann) * GAMMA_ANN - rf_ann
+    target_rhos = [1.5 * c_in, -0.5 * c_in, -1.5 * c_in, 0.0, 0.0]
+    perp_v = pd.Series(100.0, index=idx)
+    spot_v = pd.Series([100.0 * (1.0 - (r - const_term) / KAPPA_ANN) for r in target_rhos], index=idx)
+    rf_h = pd.Series(rf_ann / HOURS_PER_YEAR, index=idx)
+    rho_lag = compute_rho(spot_v, perp_v, rf_h * HOURS_PER_YEAR).shift(1)
+    btc = pd.DataFrame(
+        {
+            "spot_value": spot_v,
+            "perp_value": perp_v,
+            "rf_h": rf_h,
+            "enter": rho_lag.gt(c_in).fillna(False),
+            "exit": rho_lag.le(0.0).fillna(False),
+        },
+        index=idx,
+    )
+    sym = ex_mod.build_exit_variants({"BTCUSDT": btc}, set(), "Exit_SymBand")["BTCUSDT"]
+    hold = ex_mod.build_exit_variants({"BTCUSDT": btc}, set(), "Exit_Hold")["BTCUSDT"]
+    # At idx[2] (rho_lag = -0.5*c_in): Exit_0 exits, Exit_SymBand holds!
+    assert bool(btc.loc[idx[2], "exit"]) is True
+    assert bool(sym.loc[idx[2], "exit"]) is False
+    # At idx[3] (rho_lag = -1.5*c_in): Exit_SymBand exits!
+    assert bool(sym.loc[idx[3], "exit"]) is True
+    assert not hold["exit"].any()
+    pd.testing.assert_series_equal(btc["enter"], sym["enter"])
+    pd.testing.assert_series_equal(btc["enter"], hold["enter"])
+
+    # 2. Prospective OOS end-to-end check on short 6-session window with separate `oos_exit_*` outputs
+    eval_start = pd.Timestamp("2026-11-12 21:00:00+00:00")
+    end_close = pd.Timestamp("2026-11-20 21:00:00+00:00")
+    hist_marker = tmp_path / "exit_hysteresis_summary.csv"
+    hist_marker.write_text("HIST_OK\n")
+    (tmp_path / "capacity_symbol_liquidity.csv").write_text(
+        (ex_mod.OUT / "capacity_symbol_liquidity.csv").read_text()
+    )
+    oos_df = ex_mod.run(tmp_path, ex_mod.CAP_RAW, end_ts_arg=end_close, eval_start_ts=eval_start)
+    assert list(oos_df["design"]) == ["Exit_0", "Exit_SymBand", "Exit_Hold"]
+    assert (tmp_path / "oos_exit_summary.csv").exists()
+    assert (tmp_path / "oos_exit_capacity.csv").exists()
+    assert hist_marker.read_text() == "HIST_OK\n"
+    with pytest.raises(ValueError, match="requires both eval_start_ts and end_ts_arg"):
+        ex_mod.run(tmp_path, ex_mod.CAP_RAW, end_ts_arg=end_close)
+    with pytest.raises(ValueError, match="distinct non-empty output_prefix"):
+        ex_mod.run(tmp_path, ex_mod.CAP_RAW, end_ts_arg=end_close, eval_start_ts=eval_start, output_prefix="")
+    with pytest.raises(ValueError, match="distinct non-empty output_prefix"):
+        ex_mod.run(tmp_path, ex_mod.CAP_RAW, end_ts_arg=end_close, eval_start_ts=eval_start, output_prefix="exit_hysteresis_")
+
+    # 3. Verify intermediate NYSE close boundary cost mapping: equity fill at T1 goes to interval T1,
+    # while crypto open fill stamped at T1 opens [T1, T1+1h) and must go to interval T2!
+    c_idx = pd.DatetimeIndex([
+        pd.Timestamp("2026-06-08 20:00Z"),
+        pd.Timestamp("2026-06-09 20:00Z"),
+        pd.Timestamp("2026-06-10 20:00Z"),
+    ])
+    nav_flat = pd.Series([1.0, 1.0, 1.0], index=c_idx)
+    books_mock = {
+        "BTCUSDT": {"half_spread_bp": 1.0},
+        "SPYUSDT": {"half_spread_bp": 1.0},
+    }
+    tr_mock = pd.DataFrame(
+        [
+            {"fill_ts": c_idx[1], "is_equity": True, "perp_sym": "SPYUSDT", "perp_notional_nav": 0.1, "spot_notional_nav": 0.1, "qvol": 1e9, "vol_1h": 0.0},
+            {"fill_ts": c_idx[1], "is_equity": False, "perp_sym": "BTCUSDT", "perp_notional_nav": 0.1, "spot_notional_nav": 0.1, "qvol": 1e9, "vol_1h": 0.0},
+        ]
+    )
+    adj = ex_mod._post_impact_close_nav(nav_flat, c_idx, tr_mock, books_mock, aum_usd=10e6, y_coeff=0.7, spot_extra_bp=0.0)
+    # At c_idx[0]: unchanged 1.0. At c_idx[1]: ONLY equity SPY half-spread cost deducted (0.1 * 1bp = 0.1bp = 1e-5).
+    # At c_idx[2]: crypto BTC perp+spot half-spread cost deducted (0.2 * 1bp = 0.2bp = 2e-5; cumulative 3e-5).
+    assert adj.loc[c_idx[0]] == pytest.approx(1.0, abs=1e-12)
+    assert adj.loc[c_idx[1]] == pytest.approx(1.0 - 1e-5, abs=1e-12)
+    assert adj.loc[c_idx[2]] == pytest.approx(1.0 - 3e-5, abs=1e-12)

@@ -163,7 +163,8 @@
       "finda_perp.experiments.common_capital_buffer_audit",
       "finda_perp.experiments.common_capital_execution_audit",
       "finda_perp.experiments.common_capital_capacity_audit",
-      "finda_perp.experiments.common_capital_liquidity_cap"
+      "finda_perp.experiments.common_capital_liquidity_cap",
+      "finda_perp.experiments.common_capital_exit_hysteresis"
     ],
     "valuation_window_utc": [
       "2026-05-18T20:00:00Z",
@@ -205,6 +206,21 @@
         "hist_1h_sqrt_Y07_and_l2_sweep_net_excess_return_at_5M_and_10M"
       ]
     },
+    "prospective_oos_exit_hysteresis_protocol": {
+      "freeze_timestamp_utc": "2026-12-08T10:05:00Z",
+      "prospective_eval_window_nyse": [
+        "2026-12-09",
+        "2026-12-31"
+      ],
+      "starting_state": "no_positions_2pct_cash_98pct_token_nav_1_at_2026-12-08_close_with_terminal_closeout_on_2026-12-31",
+      "frozen_specs": [
+        "Exit_0",
+        "Exit_SymBand",
+        "Exit_Hold"
+      ],
+      "primary_test": "Exit_SymBand_minus_Exit_0_at_10M_Hist_1h_Sqrt_Y07_Spot0_with_paired_5session_block_bootstrap",
+      "output_prefix": "oos_exit_"
+    },
     "capacity_inputs_sha256": {
       "l2_depth_snapshot.json": "4945ef50ca1446648fb2807a62b88f73a9f5931a6a4b55d7e6714bb7ff91532c",
       "close_hour_5m_share.csv": "2dfdf6bd5da787dfdc628415bbf95261cb0ad35cd59f119d07a1fdf6db0fa4f3"
@@ -222,7 +238,9 @@
       "capacity_aum_curve.csv": "0b4cfa79d8b1b475374a0f9d6565fdec676f1f2a5f1c340ce09a4edc106110c5",
       "capacity_breakeven_summary.csv": "d0259724c4e6f3a0c71fa55ec5cb5b8d5e906946c5a4f8632c284cb157a88035",
       "liquidity_cap_ablation_summary.csv": "fa9891346de08a779cd55526cdc055eb4a89285e9d159e595f7bec3cd689b4c5",
-      "liquidity_cap_ablation_capacity.csv": "61b1276961fe6e5037d5e2de24302bbf02311ee66a3855939d2d38873135997c"
+      "liquidity_cap_ablation_capacity.csv": "61b1276961fe6e5037d5e2de24302bbf02311ee66a3855939d2d38873135997c",
+      "exit_hysteresis_summary.csv": "2d1263522be6674e1db67c9b6122c98a30f53a98528a67d68e3cc88d91006d0b",
+      "exit_hysteresis_capacity.csv": "ab9bd132cf276e61864306543170f2f3d0f3421596142344b20ff4bf7d973a8f"
     }
   }
 }
