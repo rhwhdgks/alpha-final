@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+import datetime
+from collections import defaultdict, deque
 
 import numpy as np
 import pandas as pd
@@ -11,16 +12,20 @@ from finda_perp.strategies.equity_carry_sim import next_equity_settlement_time
 
 
 class _Treasury:
-    def __init__(self, symbols, equities, buffer):
+    def __init__(self, symbols, equities, buffer, margin_haircut=0.0, margin_yield_equities=True):
         self.symbols = np.array(symbols)
         self.equity = np.array([s in equities for s in symbols])
-        self.buffer = buffer
-        self.cash, self.token, self.broker = buffer, 1.0 - buffer, 0.0
+        self.buffer = float(buffer)
+        # Apply OES haircut only to assets eligible for tokenized-treasury margin collateral.
+        self.haircut = np.where(self.equity & (not margin_yield_equities), 0.0, float(margin_haircut))
+        self.cash, self.token, self.broker = self.buffer, 1.0 - self.buffer, 0.0
         self.pending = defaultdict(float)
         self.receivable = defaultdict(float)
         self.short, self.spot, self.deposit, self.entry = np.zeros((4, len(symbols)))
-        # Memorandum balance for the fixed-order collateral experiment. The
-        # settled derivative cash ledger also contains funding and cash top-ups.
+        # Additional collateral locked due to OES haircut (M * h / (1 - h)).
+        # Unpledged haircut reserve returns to `token` upon isolated margin liquidation.
+        self.haircut_lock = np.zeros(len(symbols))
+        # Gross pledged BUIDL collateral principal (= eff_posted / (1 - haircut)).
         self.posted_principal = np.zeros(len(symbols))
         self.next_resize = np.zeros(len(symbols), dtype=int)
         self.next_entry = np.zeros(len(symbols), dtype=int)
@@ -55,7 +60,7 @@ class _Treasury:
             + self.broker
             + sum(self.pending.values())
             + sum(self.receivable.values())
-            + (self.spot * spot_price + self.perp_equity(perp_price)).sum()
+            + (self.spot * spot_price + self.perp_equity(perp_price) + self.haircut_lock).sum()
         )
 
     def sweep(self, nav, wire):
@@ -69,8 +74,8 @@ class _Treasury:
         spot, perp, mark = prices
         nav = self.nav(spot, perp)
         spendable = max(0.0, self.liquid(wire) - self.buffer * nav - reserved)
-        effective = self.perp_equity(perp)
-        unit_margin = np.maximum(0, mark / leverage + mark - perp)
+        effective = self.perp_equity(perp) + self.haircut_lock
+        unit_margin = np.maximum(0.0, mark / leverage + mark - perp) / (1.0 - self.haircut)
         pair_unit = spot + unit_margin
         fee_unit = fee[0] * spot + fee[1] * perp
         planned = np.full(len(spot), np.nan)
@@ -100,8 +105,6 @@ class _Treasury:
         if total > spendable:
             envelope = need * (spendable / total)
             for i in np.flatnonzero(mask & (need > envelope + 1e-14)):
-                # Below today's holding, equity sale proceeds settle later. A
-                # modest reduction can still require cash for collateral reset.
                 old = self.short[i]
 
                 def bill(q, i, old):
@@ -144,10 +147,11 @@ class _Treasury:
         claims,
         terminal=False,
     ):
+        rejected_mask = np.zeros(len(self.symbols), dtype=bool)
         spot, perp, mark = prices
         ids = np.flatnonzero(np.isfinite(planned))
         if not len(ids):
-            return
+            return rejected_mask
         q = planned[ids]
         old = self.short[ids]
         dq = q - old
@@ -155,40 +159,76 @@ class _Treasury:
         if not np.all(np.isfinite(sp + fp + mark[ids])) or np.any(sp <= 0) or np.any(fp <= 0):
             raise ValueError("Missing paired fill price")
         eff = self.perp_equity(perp)[ids]
-        posted = q * np.maximum(0, mark[ids] / leverage[ids] + mark[ids] - fp)
+        old_lock = self.haircut_lock[ids]
+        eff_posted = q * np.maximum(0.0, mark[ids] / leverage[ids] + mark[ids] - fp)
+        gross_posted = eff_posted / (1.0 - self.haircut[ids])
+        new_lock = gross_posted - eff_posted
         fee_s, fee_p = abs(dq) * sp * fee[0][ids], abs(dq) * fp * fee[1][ids]
         sale = np.where(self.equity[ids] & (dq < 0), -dq * sp - fee_s, 0)
-        cost = dq * sp + fee_s + fee_p + posted - eff + sale
-        # Release settled proceeds first. If auction gaps exhaust cash, reject
-        # submitted quantities that exceed their proportional share of funds.
+        cost = dq * sp + fee_s + fee_p + gross_posted - (eff + old_lock) + sale
+        # Release settled proceeds first. If auction gaps exhaust cash, iteratively
+        # drop the worst over-budget order(s) and re-evaluate remaining orders
+        # against full remaining funds (symbol-order independent).
         accepted = np.ones(len(ids), dtype=bool)
         # Exits/risk reductions may use the buffer. Discretionary increases may not.
         for increasing in (False, True):
             batch = (dq > 0) == increasing
-            credit = -cost[batch & (cost < 0)].sum()
-            affordable = max(0.0, self.liquid(wire) + credit - (risk_floor if increasing else 0))
-            positive = np.where(batch, np.maximum(cost, 0), 0)
-            if positive.sum() > affordable + 1e-12:
-                # Revert to cash earmarked for each submitted order. A price
-                # gap on one pair must not cancel another fully funded pair.
-                weights = np.where(positive > 0, claims[ids], 0)
-                if weights.sum() == 0:
-                    weights = (positive > 0).astype(float)
-                envelope = affordable * weights / weights.sum()
-                accepted[positive > envelope + 1e-12] = False
+            if not batch.any():
+                continue
+            if not terminal:
+                credit = -cost[batch & (cost < 0)].sum()
+                affordable = max(0.0, self.liquid(wire) + credit - (risk_floor if increasing else 0.0))
+                while True:
+                    act_pos = accepted & batch & (cost > 0)
+                    if not act_pos.any() or cost[act_pos].sum() <= affordable + 1e-12:
+                        break
+                    weights = np.where(act_pos, claims[ids], 0.0)
+                    if weights.sum() <= 0.0:
+                        weights = act_pos.astype(float)
+                    envelope = np.where(act_pos, affordable * weights / weights.sum(), np.inf)
+                    over = act_pos & (cost > envelope + 1e-12)
+                    if not over.any():
+                        break
+                    ratios = np.where(over, cost / np.maximum(envelope, 1e-18), -1.0)
+                    max_ratio = float(ratios.max())
+                    # Drop all tied worst-ratio orders together to preserve exact symbol-order invariance.
+                    accepted[over & (ratios >= max_ratio - 1e-12)] = False
             use = np.flatnonzero(accepted & batch)
             if len(use):
-                self.spend(cost[use].sum(), wire)
+                for k in use:
+                    if sale[k] > 0:
+                        self.pending[settle(ids[k])] += sale[k]
+                net_spend = float(cost[use].sum())
+                if terminal and net_spend > self.liquid(wire):
+                    # Terminal close-out valuation: fund residual fees across cash -> token -> broker -> unsettled
+                    # so no liquid account goes negative while NAV remains strictly conserved.
+                    rem = net_spend
+                    for attr in ("cash", "token", "broker"):
+                        bal = getattr(self, attr)
+                        take = min(bal, rem)
+                        setattr(self, attr, bal - take)
+                        rem -= take
+                    if rem > 1e-12:
+                        for ts_k in sorted(self.pending):
+                            take = min(self.pending[ts_k], rem)
+                            self.pending[ts_k] -= take
+                            rem -= take
+                            if rem <= 1e-12:
+                                break
+                    if rem > 1e-11:
+                        raise ArithmeticError("Terminal close-out fee exceeds positive assets")
+                else:
+                    self.spend(net_spend, wire)
             for k in np.flatnonzero(batch):
                 i = ids[k]
                 if not accepted[k]:
                     flow["rejections"] += 1
+                    rejected_mask[i] = True
                     kind = "rejected"
                 else:
-                    if sale[k] > 0:
-                        self.pending[settle(i)] += sale[k]
-                    self.deposit[i], self.entry[i] = posted[k], fp[k]
-                    self.posted_principal[i] = posted[k]
+                    self.deposit[i], self.entry[i] = eff_posted[k], fp[k]
+                    self.haircut_lock[i] = new_lock[k]
+                    self.posted_principal[i] = gross_posted[k]
                     self.spot[i] = self.short[i] = q[k]
                     self.next_resize[i] = t + interval[i]
                     flow["fees"] += fee_s[k] + fee_p[k]
@@ -200,6 +240,7 @@ class _Treasury:
                 self.orders.append(
                     (decision[i], fill[i], self.symbols[i], kind, abs(dq[k]), sp[k], fp[k], old[k], q[k])
                 )
+        return rejected_mask
 
     def liquidate(self, risk, mmr, t, when, close_auction, intrabar, flow, exposed=True):
         failed = exposed & (self.short > 0) & (self.perp_equity(risk) <= self.short * risk * mmr)
@@ -217,6 +258,9 @@ class _Treasury:
                     0.0,
                 )
             )
+            # Isolated margin forfeiture: exchange seizes deposit; unpledged haircut reserve returns to token
+            self.token += self.haircut_lock[i]
+            self.haircut_lock[i] = 0.0
             self.deposit[i] = self.short[i] = self.entry[i] = self.posted_principal[i] = 0.0
             self.next_entry[i] = t + 25
             self.unwind_at[i] = t + int(not self.equity[i] or (intrabar and close_auction[i]))
@@ -239,7 +283,7 @@ class _Treasury:
             self.spot[i] = 0.0
 
     def top_up(self, active, mark, leverage, wire, t, flow):
-        gap = np.where(active, np.maximum(0.0, self.short * mark / leverage - self.perp_equity(mark)), 0)
+        gap = np.where(active, np.maximum(0.0, self.short * mark / leverage - self.perp_equity(mark)), 0.0)
         if gap.sum() > 0:
             transfer = gap * min(1.0, self.liquid(wire) / gap.sum())
             self.spend(transfer.sum(), wire)
@@ -248,14 +292,32 @@ class _Treasury:
             flow["margin_shortfall"] += (gap - transfer).sum()
 
 
-def simulate_common_capital(panels, equity_symbols, token_hourly, wire_open, buffer=0.02, cap=0.15):
+def simulate_common_capital(
+    panels,
+    equity_symbols,
+    token_hourly,
+    wire_open,
+    buffer=0.02,
+    cap=0.15,
+    *,
+    margin_haircut: float = 0.0,
+    margin_yield_on: bool = False,
+    margin_yield_equities: bool = True,
+    custody_fee_hourly: float = 0.0,
+    crypto_fill_lag_bars: int = 0,
+):
     """Start with NAV=1. Hourly output is end-of-bar, indexed by bar start (UTC).
 
     The 15% cap limits the target spot-plus-margin capital per name. Fixed,
     presubmitted quantities clear together by phase. No cross-margin offsets.
+    Optional OES parameters (`margin_haircut`, `margin_yield_on`, `margin_yield_equities`,
+    `custody_fee_hourly`) model real on-ledger OES haircut lockups and net collateral yield.
+    `crypto_fill_lag_bars=1` shifts crypto fills by one additional hour (`decision_ts < fill_ts`).
     """
     if not panels or not 0 <= buffer < 1 or not 0 < cap <= 1:
         raise ValueError("Invalid common treasury parameters")
+    if not 0 <= margin_haircut < 1 or custody_fee_hourly < 0 or crypto_fill_lag_bars < 0:
+        raise ValueError("Invalid OES or latency parameters")
     symbols = sorted(panels)
     index = panels[symbols[0]].index
     if (
@@ -270,7 +332,13 @@ def simulate_common_capital(panels, equity_symbols, token_hourly, wire_open, buf
         raise ValueError("Misaligned common capital inputs")
     if not np.isfinite(token_hourly).all() or wire_open.isna().any():
         raise ValueError("Incomplete collateral inputs")
-    state = _Treasury(symbols, equity_symbols, buffer)
+    state = _Treasury(
+        symbols,
+        equity_symbols,
+        buffer,
+        margin_haircut=margin_haircut,
+        margin_yield_equities=margin_yield_equities,
+    )
     eq = state.equity
 
     def column(name, fallback=None):
@@ -324,7 +392,7 @@ def simulate_common_capital(panels, equity_symbols, token_hourly, wire_open, buf
                     risk,
                     mmr[t],
                     t,
-                    now + pd.Timedelta(milliseconds=offset),
+                    now + datetime.timedelta(milliseconds=int(offset)),
                     close,
                     False,
                     flow,
@@ -336,20 +404,24 @@ def simulate_common_capital(panels, equity_symbols, token_hourly, wire_open, buf
     if not (np.isfinite(scale) & (scale > 0) & (scale <= 1)).all():
         raise ValueError("Invalid exposure scale")
     div = column("dividend_per_unit")
-    rates, wire_flags = token_hourly.to_numpy(), wire_open.to_numpy(dtype=bool)
+    rates_raw = token_hourly.to_numpy(dtype=float)
+    rates = rates_raw - float(custody_fee_hourly)
+    wire_flags = wire_open.to_numpy(dtype=bool)
     rows = []
-    one_hour = pd.Timedelta(hours=1)
-    break_ms = pd.Timedelta(milliseconds=1)
+    one_hour = datetime.timedelta(hours=1)
+    fifteen_days = datetime.timedelta(days=15)
     empty = np.full(len(symbols), np.nan)
-    crypto_plan = empty.copy()
-    cash_floor_crypto = 0.0
     intervals = np.where(eq, 25, 24)  # hours until next opening margin check after this fill
-    crypto_claims = np.zeros(len(symbols))
     slip = np.where(eq, 0.0015, 0.002)
     rf = column("rf_h")
     if not np.allclose(rf, rf[:, [0]], rtol=0, atol=1e-10):
         raise ValueError("Mismatched risk-free paths")
-    last_plan_time = index[0] - break_ms
+
+    # Queue for crypto plans supporting 0-bar (bar t+1 open) or +1h lag (bar t+2 open)
+    crypto_queue: deque = deque()
+    for _ in range(crypto_fill_lag_bars + 1):
+        crypto_queue.append((empty.copy(), 0.0, np.zeros(len(symbols)), index[0]))
+
     for t, now in enumerate(index):
         end = now + one_hour
         wire = wire_flags[t]
@@ -359,6 +431,7 @@ def simulate_common_capital(panels, equity_symbols, token_hourly, wire_open, buf
             "funding": 0.0,
             "dividends": 0.0,
             "idle_yield": 0.0,
+            "margin_yield": 0.0,
             "liquidations": 0,
             "rejections": 0,
             "margin_shortfall": 0.0,
@@ -380,15 +453,17 @@ def simulate_common_capital(panels, equity_symbols, token_hourly, wire_open, buf
         flow["funding"] += received.sum()
         failed |= state.liquidate(mo[t], mmr[t], t, now, close, False, flow)
         failed |= book_events(t, False, now, close, flow)
-        crypto_plan[failed | (state.spot > state.short)] = np.nan
-        state.execute(
+
+        crypto_plan, cash_floor_crypto, crypto_claims, plan_decision_ts = crypto_queue.popleft()
+        crypto_plan[failed | (state.spot > state.short) | ((state.short == 0) & (t < state.next_entry))] = np.nan
+        rej_crypto = state.execute(
             crypto_plan,
             (spot[t], perp[t], mo[t]),
             fees,
             lev[t],
             wire,
             t,
-            stamps(last_plan_time),
+            stamps(plan_decision_ts),
             stamps(now),
             settle,
             flow,
@@ -396,12 +471,16 @@ def simulate_common_capital(panels, equity_symbols, token_hourly, wire_open, buf
             cash_floor_crypto,
             crypto_claims,
         )
+        # Rescue & record margin shortfall on any open short whose resize was rejected
+        if (rej_crypto & (state.short > 0)).any():
+            state.top_up(rej_crypto & (state.short > 0), mo[t], lev[t], wire, t, flow)
+
         # Margin rescues have access to the cash buffer even when token transfer is shut.
-        due = (t >= state.next_resize) & (state.short > 0)
+        # Exclude symbols already topped up on rejection in this bar to avoid double-counting shortfall.
+        due = (t >= state.next_resize) & (state.short > 0) & ~rej_crypto
         state.top_up(due & ((eq & ~close) | (~eq & ~wire & resize[t])), mo[t], lev[t], wire, t, flow)
 
-        # Auction orders: prior official spot and opening derivatives quotes are
-        # observable. Crypto valuation at this decision uses the opening quotes.
+        # Auction orders: prior official spot and opening derivatives quotes are observable.
         prices = (
             np.where(eq, sp_dec[t], spot[t]),
             np.where(eq, pp_dec[t], perp[t]),
@@ -411,27 +490,51 @@ def simulate_common_capital(panels, equity_symbols, token_hourly, wire_open, buf
         sells = close & ~blocked & exits[t] & (state.short > 0)
         buy = close & ~blocked & ~sells & (((state.short == 0) & enters[t]) | ((state.short > 0) & resize[t]))
         if t == len(index) - 1:
-            # The preannounced final auction closes the book. Do not submit a
-            # discretionary resize that would be immediately offset at that price.
             buy[:] = sells[:] = False
         equity_plan, reserved = state.plan(buy, sells, prices, fees, lev[t], wire, cap, scale[t])
         equity_floor = buffer * state.nav(prices[0], prices[1])
-        # In equity archives some funding is timestamped milliseconds after the
-        # opening decision. Apply before high-barrier checks and before auction.
+
         failed_late = book_events(t, True, now, close, flow)
-        # Post-open/pre-auction bases for the elapsed hour. Equity close fills
-        # start earning next hour. A later high-barrier breach has no timestamp
-        # within the bar, so its margin earns nothing for that hour.
         flow["idle_accrual_base"] = state.token
         flow["idle_yield"] = state.token * rates[t]
         state.token += flow["idle_yield"]
         failed_high = state.liquidate(mh[t], mmr[t], t, end, close, True, flow)
         flow["margin_accrual_base"] = state.posted_principal.sum()
         flow["equity_margin_accrual_base"] = state.posted_principal[eq].sum()
+        if margin_yield_on:
+            elig_margin = state.posted_principal if margin_yield_equities else np.where(eq, 0.0, state.posted_principal)
+            m_inc = float(elig_margin.sum()) * rates[t]
+            flow["margin_yield"] = m_inc
+            if m_inc >= 0.0:
+                state.token += m_inc
+            else:
+                # Net negative custody fee on a 0%-APY hour: deduct from token -> cash -> eligible haircut_lock -> eligible deposit.
+                rem = -m_inc
+                take = min(state.token, rem)
+                state.token -= take
+                rem -= take
+                if rem > 0.0:
+                    take_c = min(state.cash, rem)
+                    state.cash -= take_c
+                    rem -= take_c
+                if rem > 1e-15:
+                    elig_mask = np.ones(len(symbols), dtype=bool) if margin_yield_equities else ~eq
+                    hl_sum = float(state.haircut_lock[elig_mask].sum())
+                    if hl_sum > 0.0:
+                        take_hl = min(hl_sum, rem)
+                        state.haircut_lock[elig_mask] -= state.haircut_lock[elig_mask] * (take_hl / hl_sum)
+                        rem -= take_hl
+                if rem > 1e-15:
+                    elig_mask = np.ones(len(symbols), dtype=bool) if margin_yield_equities else ~eq
+                    dep_sum = float(np.maximum(0.0, state.deposit[elig_mask]).sum())
+                    if dep_sum > 0.0:
+                        take_dep = min(dep_sum, rem)
+                        pos_dep = np.where(elig_mask, np.maximum(0.0, state.deposit), 0.0)
+                        state.deposit -= pos_dep * (take_dep / dep_sum)
+                        rem -= take_dep
         equity_plan[failed_late | failed_high] = np.nan
 
-        # Crypto orders for the next open are decided on the previous crypto
-        # close, before any coincident equity auction or its sale receipts.
+        # Crypto orders for the next eligible open (bar t+1 or bar t+1+lag) are decided at bar t close (`end`).
         if t + 1 < len(index):
             k = t + 1
             prices = (
@@ -450,18 +553,19 @@ def simulate_common_capital(panels, equity_symbols, token_hourly, wire_open, buf
                     | ((state.short > 0) & resize[k] & (k >= state.next_resize))
                 )
             )
-            crypto_plan, crypto_claims = state.plan(
+            next_plan, next_claims = state.plan(
                 buy, sells, prices, (sf[k], pf[k]), lev[k], wire_flags[k], cap, scale[k], reserved.sum()
             )
-            cash_floor_crypto = buffer * state.nav(prices[0], prices[1])
-            last_plan_time = end - break_ms
+            next_floor = buffer * state.nav(prices[0], prices[1])
+            # Binance 1h kline closes at end - 1ms (strictly before next bar open at `end`).
+            crypto_queue.append((next_plan, next_floor, next_claims, end - datetime.timedelta(milliseconds=1)))
 
         for i in np.flatnonzero(eq & (div[t] > 0) & (state.spot > 0)):
             amount = state.spot[i] * div[t, i]
-            state.receivable[now + pd.Timedelta(days=15)] += amount
+            state.receivable[now + fifteen_days] += amount
             flow["dividends"] += amount
         state.unwind(close, spot[t], slip, t, end, settle, flow)
-        state.execute(
+        rej_eq = state.execute(
             equity_plan,
             (spot[t], perp[t], mark[t]),
             fees,
@@ -476,10 +580,11 @@ def simulate_common_capital(panels, equity_symbols, token_hourly, wire_open, buf
             equity_floor,
             reserved,
         )
+        # Rescue & record margin shortfall on any open equity short whose close resize was rejected
+        if (rej_eq & (state.short > 0)).any():
+            state.top_up(rej_eq & (state.short > 0), mark[t], lev[t], wire, t, flow)
+
         if t == len(index) - 1:
-            # Terminal mark-to-exit: value at observed close, charge both legs;
-            # equity proceeds remain subject to settlement. Orphan hedges pay
-            # emergency execution costs at an eligible close.
             if np.any(eq & (state.spot > 0) & ~close):
                 raise ValueError("Equity inventory requires a tradable terminal close")
             state.unwind(~eq | close, sv[t], slip, len(index) + 1, end, settle, flow)
@@ -500,10 +605,21 @@ def simulate_common_capital(panels, equity_symbols, token_hourly, wire_open, buf
                 np.zeros(len(symbols)),
                 terminal=True,
             )
+            if not (np.allclose(state.short, 0.0, atol=1e-11) and np.allclose(state.spot, 0.0, atol=1e-11)):
+                raise ArithmeticError("Residual open inventory after terminal close-out")
+
+        # Complete end-of-bar target-leverage deficit across ALL open shorts (including post-rejection positions)
+        end_underfunded = float(
+            np.where(
+                state.short > 0,
+                np.maximum(0.0, state.short * mark[t] / lev[t] - state.perp_equity(mark[t])),
+                0.0,
+            ).sum()
+        )
         nav = state.nav(sv[t], pv[t])
         state.sweep(nav, wire)
         marked = state.perp_equity(pv[t])
-        spent = state.spot * sv[t] + marked
+        spent = state.spot * sv[t] + marked + state.haircut_lock
         short = state.short * mark[t]
         if nav <= 0 or min(state.cash, state.token, state.broker) < -1e-10:
             raise ArithmeticError(f"Invalid common treasury at {now}")
@@ -516,11 +632,13 @@ def simulate_common_capital(panels, equity_symbols, token_hourly, wire_open, buf
                 unsettled=sum(state.pending.values()),
                 dividends_due=sum(state.receivable.values()),
                 margin=marked.sum(),
+                haircut_lock=state.haircut_lock.sum(),
                 spot_value=(state.spot * sv[t]).sum(),
                 crypto_short=short[~eq].sum(),
                 equity_short=short[eq].sum(),
                 crypto_deployed=spent[~eq].sum(),
                 equity_deployed=spent[eq].sum(),
+                end_underfunded_target_margin=end_underfunded,
                 rf_h=rf[t, 0],
                 **flow,
             )

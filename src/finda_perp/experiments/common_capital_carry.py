@@ -168,6 +168,8 @@ def _diagnostics(book: pd.DataFrame, start: pd.Timestamp, stop: pd.Timestamp) ->
         "liquidations": int(flows.liquidations.sum()),
         "rejections": int(flows.rejections.sum()),
         "peak_unfunded_target_margin_pct": (flows.margin_shortfall / flows.nav).max() * 100,
+        "peak_end_underfunded_target_margin_pct": (flows.end_underfunded_target_margin / flows.nav).max() * 100,
+        "end_underfunded_hours": int((flows.end_underfunded_target_margin > 1e-12).sum()),
     }
     for key in (
         "crypto_deployed",
@@ -272,7 +274,7 @@ def run(output: Path = OUT) -> pd.DataFrame:
         book, orders = simulate_common_capital(inputs, set(equities), rate, wire, buffer=0.02, cap=0.15)
         if not book.index.equals(clock):
             raise ValueError("Hourly capital ledger does not span all study bars")
-        cols = ["cash", "token", "spot_value", "margin", "unsettled", "broker", "dividends_due"]
+        cols = ["cash", "token", "spot_value", "margin", "haircut_lock", "unsettled", "broker", "dividends_due"]
         if not np.isfinite(book[cols + ["nav"]]).all().all():
             raise ValueError("Non-finite balance in common capital book")
         np.testing.assert_allclose(book[cols].sum(axis=1), book.nav, rtol=0, atol=1e-10)
@@ -292,6 +294,74 @@ def run(output: Path = OUT) -> pd.DataFrame:
     _paired_intervals(session_nav).to_csv(output / "paired_bootstrap.csv", index=False)
     result = pd.DataFrame(records)
     result.to_csv(output / "summary.csv", index=False)
+
+    # On-ledger OES collateral contract sensitivity (haircut, custody fee, equity margin eligibility, +1h crypto lag, equity-only)
+    custody_25bp_h = float(np.expm1(np.log1p(0.0025) / HOURS_PER_YEAR))
+    oes_specs = [
+        ("volonly", "BUIDL_OnLedger_0h_0bp_All15", panels, set(equities), 0.0, True, True, 0.0, 0),
+        ("fixed4", "BUIDL_OnLedger_0h_0bp_All15", policy_inputs["fixed4"], set(equities), 0.0, True, True, 0.0, 0),
+        ("crowding", "BUIDL_OnLedger_0h_0bp_All15", policy_inputs["crowding"], set(equities), 0.0, True, True, 0.0, 0),
+        ("volonly", "BUIDL_OES_0h_25bp_All15", panels, set(equities), 0.0, True, True, custody_25bp_h, 0),
+        ("volonly", "BUIDL_OES_2h_25bp_All15", panels, set(equities), 0.02, True, True, custody_25bp_h, 0),
+        ("fixed4", "BUIDL_OES_2h_25bp_All15", policy_inputs["fixed4"], set(equities), 0.02, True, True, custody_25bp_h, 0),
+        ("crowding", "BUIDL_OES_2h_25bp_All15", policy_inputs["crowding"], set(equities), 0.02, True, True, custody_25bp_h, 0),
+        ("volonly", "BUIDL_OES_2h_25bp_CryptoMarginOnly", panels, set(equities), 0.02, True, False, custody_25bp_h, 0),
+        ("volonly", "BUIDL_OnLedger_0h_0bp_CryptoLag1h", panels, set(equities), 0.0, True, True, 0.0, 1),
+        ("volonly", "BUIDL_OnLedger_0h_0bp_EquityOnly10", equities, set(equities), 0.0, True, True, 0.0, 0),
+    ]
+    passive_full = float(result.loc[result.strategy.eq("token_only") & result.period.eq("full"), "period_return_pct"].iloc[0])
+    passive_net25_nav = (1 + (token - custody_25bp_h)).cumprod()
+    _, passive_net25_periods = _performance(passive_net25_nav, closes, rf, "token_only", "BUIDL_net25bp")
+    passive_net25_full = float(next(r for r in passive_net25_periods if r["period"] == "full")["period_return_pct"])
+    oes_rows = []
+    oes_daily_map: dict[tuple[str, str], pd.Series] = {}
+    for pol, label, inp, eq_set, hcut, my_on, my_eq, c_h, c_lag in oes_specs:
+        bk, ords = simulate_common_capital(
+            inp,
+            eq_set,
+            token,
+            wire,
+            buffer=0.02,
+            cap=0.15,
+            margin_haircut=hcut,
+            margin_yield_on=my_on,
+            margin_yield_equities=my_eq,
+            custody_fee_hourly=c_h,
+            crypto_fill_lag_bars=c_lag,
+        )
+        cols = ["cash", "token", "spot_value", "margin", "haircut_lock", "unsettled", "broker", "dividends_due"]
+        np.testing.assert_allclose(bk[cols].sum(axis=1), bk.nav, rtol=0, atol=1e-10)
+        d_oes, p_oes = _performance(bk.nav, closes, rf, pol, label)
+        full_p = next(r for r in p_oes if r["period"] == "full")
+        start_b, stop_b = full_p["start_close"] - HOUR, full_p["end_close"] - HOUR
+        diag_o = _diagnostics(bk, start_b, stop_b)
+        h_nav = bk.nav.loc[start_b:stop_b]
+        hourly_mdd = float((h_nav / h_nav.cummax() - 1).min() * 100.0)
+        first_nav_o = bk.at[start_b, "nav"]
+        flows_o = bk.loc[(bk.index > start_b) & (bk.index <= stop_b)]
+        matched_passive = passive_net25_full if c_h > 0 else passive_full
+        oes_rows.append(
+            {
+                "strategy": pol,
+                "scenario": label,
+                "haircut_pct": hcut * 100.0,
+                "custody_fee_bp_ann": round(c_h * HOURS_PER_YEAR * 10_000.0, 1),
+                "equity_margin_eligible": my_eq,
+                "crypto_fill_lag_h": c_lag,
+                "period_return_pct": full_p["period_return_pct"],
+                "premium_vs_passive_pp": full_p["period_return_pct"] - passive_full,
+                "passive_matched_custody_pct": matched_passive,
+                "premium_vs_matched_passive_pp": full_p["period_return_pct"] - matched_passive,
+                "close_mdd_pct": full_p["close_mdd_pct"],
+                "hourly_mdd_pct": hourly_mdd,
+                "excess_sharpe": full_p["excess_sharpe"],
+                "margin_yield_bp_start_nav": float(flows_o.margin_yield.sum() / first_nav_o * 10_000.0),
+                "mean_haircut_lock_pct": float((bk.loc[(bk.index >= start_b) & (bk.index < stop_b), "haircut_lock"] / bk.loc[(bk.index >= start_b) & (bk.index < stop_b), "nav"]).mean() * 100.0),
+                **diag_o,
+            }
+        )
+        oes_daily_map[(pol, label)] = d_oes.set_index("close_ts")["nav"]
+    pd.DataFrame(oes_rows).to_csv(output / "oes_sensitivity.csv", index=False)
     return result
 
 

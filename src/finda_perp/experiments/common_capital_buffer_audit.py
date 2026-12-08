@@ -26,7 +26,7 @@ def run() -> Path:
     rows = []
     for buffer in (0.0, 0.02, 0.05):
         book, _ = simulate_common_capital(panels, set(equities), token, wire_open, buffer=buffer, cap=0.15)
-        balances = book[["cash", "token", "spot_value", "margin", "unsettled", "broker", "dividends_due"]]
+        balances = book[["cash", "token", "spot_value", "margin", "haircut_lock", "unsettled", "broker", "dividends_due"]]
         np.testing.assert_allclose(balances.sum(axis=1, skipna=False), book.nav, rtol=0, atol=1e-12)
         _, periods = carry._performance(book.nav, closes, book.rf_h, "volonly", "BUIDL")
         for period in periods:

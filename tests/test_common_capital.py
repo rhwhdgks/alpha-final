@@ -260,3 +260,157 @@ def test_buidl_effective_apy_recovers_provider_daily_accrual(monkeypatch):
     clock = pd.date_range("2026-06-08", periods=24, freq="h", tz="UTC")
     monkeypatch.setattr(carry, "load_empirical_rwa_hourly", lambda _pool, _times: np.full(len(clock), apy))
     assert (1 + carry.buidl_hourly_return(clock)).prod() - 1 == pytest.approx(daily, abs=1e-14)
+
+
+def test_rejected_resize_records_underfunded_target_margin_and_attempts_top_up():
+    """Rejected resize on an open short attempts margin top-up and tracks end-of-bar deficit."""
+    clock = pd.date_range("2026-06-08 18:00", periods=4, freq="h", tz="UTC")
+    panel = constant_market(clock)
+    panel["decision_spot"] = 100.0
+    panel["decision_perp"] = 100.0
+    panel["decision_mark"] = 100.0
+    panel["perp_value"] = 100.0
+    panel["mark_high"] = 100.0
+    panel["trade"] = [True, False, True, True]
+    panel["enter"] = [True, False, False, False]
+    panel["rebalance"] = [False, False, True, False]
+    panel.loc[clock[2], ["spot", "perp", "mark", "spot_value", "perp_value", "mark_high"]] = 112.0
+    wire = pd.Series(True, index=clock)
+    book, orders = simulate_common_capital(
+        {"AAA": panel}, {"AAA"}, pd.Series(0.0, index=clock), wire, buffer=0.02, cap=0.98
+    )
+    assert "rejected" in set(orders.kind)
+    assert book.loc[clock[2], "margin_shortfall"] > 0.0
+    assert book.loc[clock[2], "end_underfunded_target_margin"] > 0.0
+
+
+def test_partial_batch_reallocates_freed_budget_when_peer_drops():
+    """Iterative water-filling drops over-budget peer and fills affordable order."""
+    clock = pd.date_range("2026-06-08 18:00", periods=3, freq="h", tz="UTC")
+    good = constant_market(clock)
+    bad = constant_market(clock)
+    for p in (good, bad):
+        p["decision_spot"] = 100.0
+        p["decision_perp"] = 100.0
+        p["decision_mark"] = 100.0
+        p["perp_value"] = 100.0
+        p["trade"] = [True, False, True]
+        p["enter"] = [True, False, False]
+    good.loc[clock[0], ["spot", "perp", "mark", "spot_value", "perp_value"]] = 105.0
+    bad.loc[clock[0], ["spot", "perp", "mark", "spot_value", "perp_value"]] = 250.0
+    wire = pd.Series(True, index=clock)
+    _, orders = simulate_common_capital(
+        {"GOOD": good, "BAD": bad}, {"GOOD", "BAD"}, pd.Series(0.0, index=clock), wire, buffer=0.02, cap=0.60
+    )
+    first_fill = orders.loc[orders.fill_ts == clock[0] + pd.Timedelta(hours=1)].set_index("symbol")
+    assert first_fill.loc["BAD", "kind"] == "rejected"
+    assert first_fill.loc["GOOD", "kind"] == "enter"
+
+
+def test_oes_haircut_and_custody_fee_conserve_nav_and_lock_collateral():
+    """On-ledger 2% OES haircut locks exact M*h/(1-h), equity exclusion skips haircut, and custody fee charges even on 0% APY hours."""
+    clock = pd.date_range("2026-06-08 18:00", periods=4, freq="h", tz="UTC")
+    panel = constant_market(clock)
+    panel["trade"] = [True, False, False, True]
+    panel["enter"] = [True, False, False, False]
+    rate = pd.Series([0.0001, 0.0, 0.0001, 0.0], index=clock)
+    wire = pd.Series(True, index=clock)
+    bk_ideal, _ = simulate_common_capital(
+        {"AAA": panel}, {"AAA"}, rate, wire, buffer=0.02, cap=0.50,
+        margin_haircut=0.0, margin_yield_on=True, custody_fee_hourly=0.0,
+    )
+    bk_oes, _ = simulate_common_capital(
+        {"AAA": panel}, {"AAA"}, rate, wire, buffer=0.02, cap=0.50,
+        margin_haircut=0.02, margin_yield_on=True, custody_fee_hourly=0.00001,
+    )
+    bk_no_eq, _ = simulate_common_capital(
+        {"AAA": panel}, {"AAA"}, rate, wire, buffer=0.02, cap=0.50,
+        margin_haircut=0.02, margin_yield_on=True, margin_yield_equities=False, custody_fee_hourly=0.00001,
+    )
+    cols = ["cash", "token", "spot_value", "margin", "haircut_lock", "unsettled", "broker", "dividends_due"]
+    np.testing.assert_allclose(bk_oes[cols].sum(axis=1), bk_oes.nav, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(bk_no_eq[cols].sum(axis=1), bk_no_eq.nav, rtol=0, atol=1e-12)
+    expected_lock = bk_oes.loc[clock[1], "margin"] * (0.02 / 0.98)
+    assert bk_oes.loc[clock[1], "haircut_lock"] == pytest.approx(expected_lock, rel=1e-12)
+    assert bk_oes.loc[clock[1], "margin_yield"] < 0.0
+    assert bk_oes.loc[clock[1], "idle_yield"] < 0.0
+    assert bk_no_eq.loc[clock[1], "haircut_lock"] == pytest.approx(0.0, abs=1e-15)
+    assert bk_no_eq.loc[clock[1], "margin_yield"] == pytest.approx(0.0, abs=1e-15)
+    assert bk_ideal.loc[clock[1], "haircut_lock"] == 0.0
+    assert bk_oes.nav.iloc[-1] < bk_ideal.nav.iloc[-1]
+
+    # Even when cash == 0 and token == 0 on a 0%-APY hour, custody fee must never make token/cash negative
+    bk_zero_liq, _ = simulate_common_capital(
+        {"AAA": panel}, {"AAA"}, pd.Series(0.0, index=clock), wire, buffer=0.0, cap=1.0,
+        margin_haircut=0.02, margin_yield_on=True, custody_fee_hourly=0.0001,
+    )
+    np.testing.assert_allclose(bk_zero_liq[cols].sum(axis=1), bk_zero_liq.nav, rtol=0, atol=1e-12)
+    assert (bk_zero_liq[["cash", "token", "broker"]] >= -1e-12).all().all()
+
+
+def test_crypto_fill_lag_and_strict_causality_and_cooldown_guard():
+    """Both lag=0 and lag=1 enforce strict decision_ts < fill_ts, and queued lagged orders respect post-liquidation cooldown."""
+    clock = pd.date_range("2026-06-08 18:00", periods=6, freq="h", tz="UTC")
+    crypto = constant_market(clock)
+    crypto["enter"] = [False, True, True, True, True, False]
+    crypto["rebalance"] = True
+    wire = pd.Series(True, index=clock)
+    _, orders_0 = simulate_common_capital(
+        {"BTCUSDT": crypto}, set(), pd.Series(0.0, index=clock), wire, buffer=0.02, cap=0.50,
+        crypto_fill_lag_bars=0,
+    )
+    _, orders_1 = simulate_common_capital(
+        {"BTCUSDT": crypto}, set(), pd.Series(0.0, index=clock), wire, buffer=0.02, cap=0.50,
+        crypto_fill_lag_bars=1,
+    )
+    for ords in (orders_0, orders_1):
+        valid = ords[ords.decision_ts.notna()]
+        assert (valid.decision_ts < valid.fill_ts).all()
+    enter_1 = orders_1.loc[orders_1.kind == "enter"].iloc[0]
+    assert enter_1.fill_ts == clock[2]
+    assert enter_1.fill_ts - enter_1.decision_ts > pd.Timedelta(hours=1)
+
+    # Enter at bar 2 (planned at bar 0 close -> lag=1), liquidate at bar 3 open, unwind at bar 4 open;
+    # a lagged resize/entry queued at bar 2 close (when position was active, scheduled for bar 4 open) must be blocked by cooldown.
+    liq = constant_market(clock)
+    liq["mark_open"] = 100.0
+    liq["mark_high"] = 100.0
+    liq["perp_value"] = 100.0
+    liq["enter"] = [False, True, True, True, True, False]
+    liq["rebalance"] = True
+    liq.loc[clock[3], ["mark_open", "mark_high", "mark", "perp", "perp_value"]] = 150.0
+    _, ords_liq = simulate_common_capital(
+        {"BTCUSDT": liq}, set(), pd.Series(0.0, index=clock), wire, buffer=0.02, cap=0.50,
+        crypto_fill_lag_bars=1,
+    )
+    assert "liquidation" in set(ords_liq.kind)
+    assert "unwind" in set(ords_liq.kind)
+    after_liq = ords_liq[(ords_liq.fill_ts > clock[3]) & ords_liq.kind.isin(["enter", "resize"])]
+    assert after_liq.empty
+
+
+def test_terminal_close_out_with_closed_wire_preserves_nonnegative_cash_and_nav():
+    """Terminal close-out when wire is closed and cash < fee draws cleanly from token/proceeds without negative cash."""
+    clock = pd.date_range("2026-06-08 18:00", periods=3, freq="h", tz="UTC")
+    eq = constant_market(clock)
+    eq["mark_open"] = 100.0
+    eq["mark_high"] = 100.0
+    eq["perp_value"] = 100.0
+    eq["trade"] = [True, False, True]
+    eq["enter"] = [True, False, False]
+    eq["spot_fee"] = 0.001
+    eq["perp_fee"] = 0.05
+    # Perp rises to 122 on terminal bar (above mmr so no liquidation, but perp_fee > remaining perp_equity -> net_spend > 0 with cash == 0)
+    eq.loc[clock[2], ["perp", "perp_value", "mark", "mark_open", "mark_high"]] = 122.0
+    wire = pd.Series([True, False, False], index=clock)
+    bk, ords = simulate_common_capital(
+        {"EQ": eq}, {"EQ"}, pd.Series(0.0, index=clock), wire, buffer=0.0, cap=1.0,
+    )
+    # Confirm free cash was 0 before terminal bar and terminal close executed while wire was closed
+    assert bk.loc[clock[1], "cash"] == pytest.approx(0.0, abs=1e-12)
+    assert "terminal" in set(ords.kind)
+    cols = ["cash", "token", "spot_value", "margin", "haircut_lock", "unsettled", "broker", "dividends_due"]
+    np.testing.assert_allclose(bk[cols].sum(axis=1), bk.nav, rtol=0, atol=1e-12)
+    assert (bk[["cash", "token", "broker"]] >= -1e-12).all().all()
+    assert bk.spot_value.iloc[-1] == pytest.approx(0.0, abs=1e-12)
+    assert bk.margin.iloc[-1] == pytest.approx(0.0, abs=1e-12)

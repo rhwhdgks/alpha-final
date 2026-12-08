@@ -86,6 +86,7 @@ def run(directory: Path = OUT) -> pd.DataFrame:
     start, end = benchmark.index[[0, -1]]
     passive_return = benchmark.iloc[-1] / benchmark.iloc[0] - 1
     rows = []
+    close_nav_by_strategy: dict[str, pd.Series] = {}
     for strategy, cell in fixed.iterrows():
         hourly = pd.read_csv(
             directory / f"{strategy}_usdt_hourly.csv", parse_dates=["bar_open_ts"]
@@ -102,6 +103,7 @@ def run(directory: Path = OUT) -> pd.DataFrame:
         nav = hourly.nav + (earnings - earnings.iloc[0])
         nav.index = hourly.index + HOUR
         close_nav = nav.loc[benchmark.index]
+        close_nav_by_strategy[strategy] = close_nav
         base = close_nav.iloc[0]
         total_return = close_nav.iloc[-1] / base - 1
         if not np.isclose(100 * total_return, cell.period_return_pct, atol=1e-10, rtol=0):
@@ -132,6 +134,33 @@ def run(directory: Path = OUT) -> pd.DataFrame:
         )
     result = pd.DataFrame(rows)
     result.to_csv(directory / "execution_audit.csv", index=False)
+
+    # Consistent paired circular block bootstrap DIRECTLY on the two-balance-yield daily NAV paths
+    boot_rows = []
+    pairs = [
+        ("volonly", "token_only", close_nav_by_strategy["volonly"], benchmark),
+        ("fixed4", "token_only", close_nav_by_strategy["fixed4"], benchmark),
+        ("crowding", "token_only", close_nav_by_strategy["crowding"], benchmark),
+        ("volonly", "fixed4", close_nav_by_strategy["volonly"], close_nav_by_strategy["fixed4"]),
+        ("volonly", "crowding", close_nav_by_strategy["volonly"], close_nav_by_strategy["crowding"]),
+    ]
+    for strat_a, strat_b, nav_a, nav_b in pairs:
+        low, high = _paired_interval(nav_a, nav_b, block=5)
+        obs = 100.0 * ((nav_a.iloc[-1] / nav_a.iloc[0] - 1.0) - (nav_b.iloc[-1] / nav_b.iloc[0] - 1.0))
+        boot_rows.append(
+            {
+                "treatment": strat_a,
+                "control": strat_b,
+                "path": "fixed_order_both_yield",
+                "block_sessions": 5,
+                "draws": 10000,
+                "seed": 42,
+                "observed_pp": obs,
+                "ci95_low_pp": low,
+                "ci95_high_pp": high,
+            }
+        )
+    pd.DataFrame(boot_rows).to_csv(directory / "paired_bootstrap_both_yield.csv", index=False)
     return result
 
 

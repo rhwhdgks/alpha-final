@@ -96,3 +96,17 @@
 ## 공통 자본 원장의 금리·버퍼·체결비용 검수
 
 BUIDL 이더리움 기관 클래스의 전일 APY 187개(5월 17일~11월 19일)를 공개 관측값과 대조했다. 공급자가 일별 금리를 복리로 연환산하므로 공통 원장의 시간당 환산식과 전액 보유 기준선을 함께 수정했다. 하루 복리로 원래의 일수익률이 복원되는지 회귀 테스트를 추가했다. 동일 원장의 버퍼 0%·2%·5%, 두 잔고 이자 귀속, 양쪽 체결금액과 시간봉 표시 평가의 한계를 검수했다. 원자료는 로컬 입력이며 저장소에는 재현 코드, 숫자표와 결과 파일 해시를 제공한다. [검수 결과](executive_summary.md#공통-원장의-버퍼와-실행비용-검수) · [검증 해시](../results/benchmarks/manifest.json)
+
+---
+
+## 7. 공통 자본 원장 4차 감사 및 온레저 OES·통계 정합성 수정 (`2026-12-08`)
+
+대상 모듈: `strategies/common_capital.py`, `experiments/common_capital_carry.py`, `experiments/common_capital_buffer_audit.py`, `experiments/common_capital_execution_audit.py`, `tests/test_common_capital.py`
+
+| 등급 | 식별 항목 | 진단 내용 | 적용된 수정 및 검증 |
+|---|---|---|---|
+| **P0** | **동시 주문 부분 체결의 과다 거절 및 순서 독립성** | 기존 `execute()`가 전체 배치 결제 불가 시 사전 배정 예산만으로 1회 필터링해, 감액·청산으로 풀리는 자금을 반영하지 못해 불필요한 거절(VolOnly 110건)이 발생했음. | 전체 결제 가능 여부를 검사하며 초과 비율 최댓값 주문을 반복 제거하는 **종목 순서 독립적 반복 water-filling**으로 교체(동순위 주문은 대칭성 유지를 위해 동시 탈락). VolOnly 거절 주문 `110 → 45건` 감소. 회귀 테스트 `test_partial_batch_reallocates_freed_budget_when_peer_drops` 추가. |
+| **P0** | **거절 후 잔존 숏 보충 누락·중복 집계 및 미충당 지표 분리** | 주문 거절 뒤 잔존 숏의 `top_up()` 누락 또는 같은 봉 예정 보충과의 중복 합산 가능성이 있었고, 예정 보충 미충당과 리밸런싱 사이 봉말 시가평가 드리프트가 분리되지 않았음. | 거절된 잔존 숏에 즉시 `top_up()`을 실행하되 같은 봉 예정 보충 마스크에서 `~rej_crypto`로 중복 집계를 차단하고, `end_underfunded_target_margin` 컬럼을 별도 기록(2% 버퍼 예정 보충 미충당 26시간·최대 1.267% vs 봉말 시가평가 부족 3,694시간·최대 7.336%). 회귀 테스트 `test_rejected_resize_records_underfunded_target_margin_and_attempts_top_up` 추가. |
+| **P0** | **온레저 OES 담보 제약(헤어컷·수탁비·주식 적격성) 직접 모형화** | 사후 가산 분해만으로는 BUIDL 담보의 `2%` 헤어컷 잠금, 연 `25bp` 수탁비(0%-APY 시간 포함), 주식 미적격 시 현금 증거금 전환의 자금 제약과 재투자 경로를 검증할 수 없었음. | `common_capital.py`에 종목별 `haircut` 벡터(`margin_yield_equities=False` 시 주식 헤어컷 0%·이자 0%), 선형 차감 `custody_fee_hourly`(0%-APY 시간 포함), `margin_yield_on`을 원장 내부에 구현. 3전략·10개 시나리오(`oes_sensitivity.csv`) 및 동일 25bp 수탁비 차감 패시브 기준선(`1.6114%`) 산출, NAV 보존 오차 `< 10⁻¹⁵` 검증. 회귀 테스트 `test_oes_haircut_and_custody_fee_conserve_nav_and_lock_collateral` 추가. |
+| **P0** | **엄격 인과성(`decision_ts < fill_ts`), 지연 주문 쿨다운, 종료 청산 음수 현금 방지** | 크립토 기본 경로의 `decision_ts == fill_ts` 위반 가능성, `crypto_fill_lag_bars=1` 대기 주문의 청산 후 쿨다운 우회 가능성, `terminal=True`·`wire=False` 시 음수 현금 발생 가능성을 점검함. | 크립토 결정 시각을 Binance 1시간봉 실제 마감(`end − 1ms`)으로 기록해 전 주문 `decision_ts < fill_ts` 검증, 대기 큐 체결 전 `next_entry` 쿨다운 차단 추가, `terminal=True` 잔여 수수료를 `cash → token → broker → unsettled` 순으로 정산해 음수 현금 방지 및 종료 재고 0 단언 추가. 회귀 테스트 `test_crypto_fill_lag_and_strict_causality_and_cooldown_guard`, `test_terminal_close_out_with_closed_wire_preserves_nonnegative_cash_and_nav` 추가. |
+| **P1** | **3전략 동등 표기, 두 잔고 직접 대응 부트스트랩, APY 환산 범위 일치** | 대표 표가 VolOnly만 강조했고 대응 부트스트랩이 대기이자 경로에만 적용돼 있었으며, 아카이브 분리 계좌 모듈의 APY 환산 기준 표기를 명확히 구분할 필요가 있었음. | 대표 표에 전액 BUIDL·고정 4배·VolOnly·쏠림 조절 4개 행을 동등 병기하고 두 잔고 이자 경로에서 직접 5세션 대응 원형 블록 부트스트랩(`paired_bootstrap_both_yield.csv`, 10,000회) 산출. 공통 원장(`common_capital*.py`)은 유효복리 역산(`expm1(log1p(APY)/8760)`, 패시브 `1.7408%`)을 사용하고, 기존 분리 계좌 아카이브 모듈(`joint_carry_overlay.py`, `carry_buffer_attribution.py`)은 아카이브 표 재현성 보존을 위해 `APY/8760`을 유지함을 명시. 전체 회귀 테스트 **81개** 통과. [회귀 테스트](../tests/test_common_capital.py) · [결과 파일 해시](../results/benchmarks/manifest.json) |
