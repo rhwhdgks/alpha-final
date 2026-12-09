@@ -33,6 +33,7 @@ import pandas as pd
 from scipy.optimize import minimize
 from scipy.stats import norm
 
+from finda_perp.data_sources.binance_tradfi import build_nyse_trading_dates_2026, us_market_close_utc
 from finda_perp.experiments.common_capital_capacity_audit import (
     CAP_RAW,
     EQ_HOURLY_DIR,
@@ -252,8 +253,9 @@ def build_causal_ou_estimates(
                 prev_x = None
                 continue
             dt_yr = float((t1 - t0) / pd.Timedelta(days=365.0))
+            expected_hours = int((t1 - t0) / HOUR)
             sub_fr = df.loc[t0 : t1 - HOUR, "fr_regular"]
-            if len(sub_fr) == 0 or sub_fr.isna().any():
+            if len(sub_fr) != expected_hours or sub_fr.isna().any():
                 prev_block_idx = None
                 prev_x = None
                 continue
@@ -371,12 +373,21 @@ def build_policy_panels(
     crypto_thresh = KAPPA_ANN * 2.0 * (spot_fee + perp_fee)
 
     # Precompute scheduled actual elapsed `dt_next` (years) between consecutive 5-session block closes
+    # using the official NYSE calendar so the last block never depends on sample end date.
+    nyse_2026 = build_nyse_trading_dates_2026("2026-01-01", "2026-12-31")
+    nyse_close_opens = [us_market_close_utc(d) - HOUR for d in nyse_2026]
+    close_pos = {ts: i for i, ts in enumerate(nyse_close_opens)}
     block_dt_next: dict[pd.Timestamp, float] = {}
     for k in range(len(block_closes)):
         if k + 1 < len(block_closes):
             block_dt_next[block_closes[k]] = float((block_closes[k + 1] - block_closes[k]) / pd.Timedelta(days=365.0))
         else:
-            block_dt_next[block_closes[k]] = 7.0 / 365.0
+            idx_cur = close_pos.get(block_closes[k])
+            if idx_cur is not None and idx_cur + 5 < len(nyse_close_opens):
+                next_blk = nyse_close_opens[idx_cur + 5]
+                block_dt_next[block_closes[k]] = float((next_blk - block_closes[k]) / pd.Timedelta(days=365.0))
+            else:
+                block_dt_next[block_closes[k]] = 7.0 / 365.0
     block_set = set(block_closes)
 
     out: dict[str, pd.DataFrame] = {}

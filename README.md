@@ -18,6 +18,8 @@
 - **실행 여유폭 & 모형별 손익분기 운용 규모(Capacity)**: VolOnly의 전액 BUIDL(`1.7408%`) 대비 추가수익 `1.0154%p`는 기존 수수료(48.86bp) 외에 양쪽 체결 명목당 평균 **3.851bp**의 추가 비용이 들면 소진된다. 관측 1시간 종가 거래대금(제곱근 시장충격 $Y=0.5\text{–}0.7$, 현물 0bp)과 표본 외 야간 L2 호가창 단일 스위프(`2026-12-08T08:33Z`)로 추정한 균등 15% 상한 전략의 손익분기 운용 규모는 각각 **`$2.81M ~ $5.51M`** 및 **`$6.19M`**(최근 11~12월 주식 거래대금 보정 사후 민감도 `$4.28M ~ $8.40M`)이며, `$10M` 기준 모형별 전체 추가 체결비용 중 `COIN` 단일 종목 비중이 `30.1%~35.1%`를 차지했다. [버퍼·실행비용·운용 규모 검수](docs/executive_summary.md#관측-호가거래량-기반-모형별-손익분기-운용-규모capacity-검수-vs-385bpdollar)
 - **기관 규모 확장 2×2 설계 개선 & 대칭 비용 밴드 청산(`Exit_SymBand`, `2026-12-08T10:05Z` 사전 동결 · `2026-12-09~12-31` 순수 전향 OOS)**: 리밸런싱 20% 무거래 구간(`Uniform15_DB20`)과 인과 유동성 상한(`LiqCap15_DB20`, $\theta=15\%$)을 결합하면 표본 1h($Y=0.7$) 고정경로 용량이 `$2.81M → $7.07M`(최근 11~12월 `$9.84M`)으로 개선되나 `$10M`에서는 여전히 `−13.26bp`였다. 같은 10종에 상한을 `25%`로 키우는 탐색 안(단독 `−22.71bp`, `NoTrim` 결합 `−19.35bp`)은 모형상 기각됐고, 대신 추가 파라미터 없이 기존 진입 문턱을 대칭 재사용한 청산 규칙(`Exit_SymBand`: 주식 `<= −3%/yr`, 크립토 `<= −c_in`)을 적용하자 `enter+exit` 합계 회전이 `−81.4%`(`11.70 → 2.17배`), 총 회전이 `9.17배`(−43.2%)로 줄며 탐색 표본(5~11월)에서 **`$10M` `Hist 1h Y=0.7` 순초과수익이 `+37.54bp`**(`Exit_0` 대비 **`+50.80bp`**, 95% CI `[+0.135, +0.951]%p`; 패시브 대비 95% CI `[−0.441, +1.150]%p`; 6개 비용 모형 전부 `$10M` 양수, L2 `+49.15bp`, OES `2.4976%`, 청산 0건, 90분위 1h 참여율 `4.8%`)를 기록했다. [2×2 설계 개선 및 `Exit_SymBand` 검증](docs/executive_summary.md#대칭-비용-밴드-청산-히스테리시스exit_symband를-통한-10m-기관-운용-가능성-검증)
 
+- **이론 기반 동적 전환 경계 (`Theory_CostAmort` · `Theory_Bellman_5d`)**: 임의 고정 임계치(`+3% / −3%`) 대신 채권 토큰 기회비용($f^* = r_{\text{BUIDL}}$), 종목별 인과 거래비용($c_{\text{in/out},i,t}(W)$, 원시 Parkinson 변동성 + DTCC 정규 T+1 달력), 5월 16일 개편 이후 비중첩 5세션 평균회귀 속도($\hat{\kappa}_t$)를 결합했다. 워밍업 이후 111세션(`2026-06-15 20:00Z` 무포지션 출발 ~ `11-20`, 패시브 `1.4702%`) 공정 비교에서 주력 `Theory_CostAmort`는 `$10M` 순초과수익 **`+27.78bp`**(`Exit_0_SymCrypto` 대비 `+29.83bp` `[+0.049, +0.530]%p`, 고정경로 $W^*$ `$38.71M`, L2 `+35.91bp`, 6/6 모형 흑자, 청산 0건)를 기록했고, 각 전략별 레버리지에 맞춰 `LiqCap15` 상한을 재산출한 최종 비교에서는 `VolOnly`와 `Fixed4`(`+0.28%p`, `$38.5M`)가 유사하며 `Crowding`(`−0.70%p`, `$0.5M`)만 탈락했다. [이론 기반 전환 경계 검증](docs/executive_summary.md#이론-기반-동적-전환-경계theory_costamort--theory_bellman_5d-검증) · [공유용 노트북](notebooks/)
+
 ## 학회 본표본의 분리 계좌 대조군
 
 **분리 계좌 비교에서는 크립토와 미국 주식·ETF 모두 종목별 계좌 순자산의 2%를 거래소 현금 목표로 둔다.** 고정 배율·VolOnly·쏠림 조절을 같은 현금 기준에서 비교하기 위한 설정이다. 0%·5%에서 결론이 얼마나 달라지는지 함께 제시한다. VolOnly에서 실제 평균 거래소 현금은 통합 순자산의 1.79%였다. 조달시간·변동성에 연동한 별도 실험의 평균은 1.96%였다. [학회용 비교표와 환매시간 가정](docs/executive_summary.md#두-시장에-적용할-버퍼)
@@ -66,6 +68,7 @@ finda-perp-collateral/
 │       ├── common_capital_capacity_audit.py     # 실측 1h 거래대금·L2 오더북 기반 AUM 운용 용량(Capacity) 검수
 │       ├── common_capital_liquidity_cap.py      # 인과 유동성 비례 상한 · 20% 무거래 구간 2×2 용량 확장 분해
 │       ├── common_capital_exit_hysteresis.py    # 대칭 비용 밴드 청산(`Exit_SymBand`) $10M 용량·위험 검증
+│       ├── common_capital_theory_switching.py   # 채권금리·거래비용·평균회귀 기반 동적 전환 경계(`Theory_CostAmort`)
 │       ├── collateral_v5.py                     # Fedwire · USYC 면제 · 풀 우선 체결 · SGOV 기준선
 │       ├── carry_p0_2x2.py                      # P0 수정 캐리 레버리지 곡선 & 고정경로 2×2 분해
 │       ├── carry_robustness_and_empirical.py    # Fedwire 청산 검정 · 2026 실측 RWA APY · 5종목 강건성
@@ -75,6 +78,10 @@ finda-perp-collateral/
 │       ├── equity_carry_and_shared_pool.py      # Window 3 미국주식·ETF 캐리(T+1) & 크립토·주식 동적 공유 풀
 │       ├── equity_crowding_backtest.py          # 2026 바이낸스 주식 무기한 ①②④ 백테스트 및 부트스트랩
 │       └── audit_binance_coverage.py            # Binance TradFi 활성 종목 및 Vision 5분 OI 커버리지 감사
+├── notebooks/
+│   ├── 01_collateral_and_ledger_overview.ipynb          # 15종 통합 원장 · 이자 원천 · 버퍼 · OES 재현
+│   ├── 02_10m_capacity_and_theory_switching.ipynb       # $10M 비용 · 1차 개선 · 이론 기반 기준 · 최종 최신화
+│   └── 03_team_strategy_sandbox.ipynb                   # 팀원용 차익거래 시그널 교체 및 자동 검증 샌드박스
 ├── data/
 │   ├── manifests/               # 원자료 SHA-256 해시 및 Binance 커버리지 감사 manifest (Git 추적)
 │   └── raw/                     # 로컬 원자료 캐시 (.gitignore 제외)
@@ -112,6 +119,10 @@ python -m finda_perp.experiments.common_capital_execution_audit
 python -m finda_perp.experiments.common_capital_capacity_audit
 python -m finda_perp.experiments.common_capital_liquidity_cap
 python -m finda_perp.experiments.common_capital_exit_hysteresis
+python -m finda_perp.experiments.common_capital_theory_switching
+
+# 팀원 공유용 노트북 실행 (선행 CSV 생성: 위 common_capital_carry / capacity_audit / liquidity_cap 먼저 실행 필요)
+jupyter lab notebooks/03_team_strategy_sandbox.ipynb
 
 # 분리 계좌·종가 재배분 및 11월 연장 검증
 python -m finda_perp.experiments.joint_carry_overlay

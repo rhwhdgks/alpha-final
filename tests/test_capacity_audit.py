@@ -576,3 +576,12 @@ def test_theory_switching_causality_settlement_and_bellman() -> None:
     ou1, _, _ = th.build_causal_ou_estimates(eq_raw_base, set(eq_raw_base), rb, closes, min_pairs=20)
     ou2, _, _ = th.build_causal_ou_estimates(eq_raw_mut, set(eq_raw_mut), rb, closes, min_pairs=20)
     pd.testing.assert_frame_equal(ou1.loc[:cut], ou2.loc[:cut])
+
+    # Missing intermediate hourly bar inside a 5-session block must drop that block and its adjacent OU pairs
+    eq_raw_gap = {k: v.copy() for k, v in eq_raw_base.items()}
+    # Drop 1 intermediate bar inside the 2nd 5-session block for symbol A1
+    drop_ts = closes[7] - pd.Timedelta(hours=3)
+    eq_raw_gap["A1"] = eq_raw_gap["A1"].drop(index=[drop_ts])
+    ou_gap, _, bstate_gap = th.build_causal_ou_estimates(eq_raw_gap, set(eq_raw_gap), rb, closes, min_pairs=20)
+    assert len(bstate_gap["A1"]) == len(th.build_causal_ou_estimates(eq_raw_base, set(eq_raw_base), rb, closes, min_pairs=20)[2]["A1"]) - 1
+    assert ou_gap["n_pairs"].iloc[-1] == ou1["n_pairs"].iloc[-1] - 2
