@@ -585,3 +585,39 @@ def test_theory_switching_causality_settlement_and_bellman() -> None:
     ou_gap, _, bstate_gap = th.build_causal_ou_estimates(eq_raw_gap, set(eq_raw_gap), rb, closes, min_pairs=20)
     assert len(bstate_gap["A1"]) == len(th.build_causal_ou_estimates(eq_raw_base, set(eq_raw_base), rb, closes, min_pairs=20)[2]["A1"]) - 1
     assert ou_gap["n_pairs"].iloc[-1] == ou1["n_pairs"].iloc[-1] - 2
+
+
+def test_simplified_primary_baseline_and_collateral_ladder() -> None:
+    """Verify simplified default (`Fixed4 + Uniform15 + DB20`), collateral ladder ordering, and 0%->2% buffer safety."""
+    from finda_perp.experiments import common_capital_theory_switching as th
+
+    ctx = th._prepare_switching_context()
+    summary_df, _ = th.run_theory_switching_comparison(write_outputs=False, ctx=ctx)
+    assert bool(summary_df["use_vol_cap"].iloc[0]) is False
+    assert bool(summary_df["use_liquidity_cap"].iloc[0]) is False
+    primary = summary_df[summary_df["policy"] == "Theory_CostAmort"].iloc[0]
+    assert primary["usdt_pct"] < primary["buidl_pct"]
+    assert primary["net_10m_y07_bp"] > 0.0
+    assert primary["n_pos_6models"] == 6
+    assert primary["oes_liqs"] == 0
+
+    ladder_df, buf_df, oes_df = th.run_collateral_ladder(write_outputs=False, ctx=ctx)
+    lmap = ladder_df.set_index("tier")
+    # Collateral monotonicity on fixed strategy orders: USDT < Idle-only < Idle+Margin
+    assert lmap.loc["USDT_Only_SamePath", "net_10m_pct"] < lmap.loc["BUIDL_Idle_Only", "net_10m_pct"] < lmap.loc["BUIDL_Idle_And_Margin", "net_10m_pct"]
+    assert lmap.loc["USDT_Only_SamePath", "vs_passive_pp"] < 0.0 < lmap.loc["BUIDL_Idle_And_Margin", "vs_passive_pp"]
+    assert lmap.loc["USDT_24x7_NoWire", "vs_passive_pp"] < 0.0
+    # 2% cash buffer eliminates the 0% buffer liquidation and cuts margin shortfall hours sharply
+    bmap = buf_df.set_index("buffer_pct")
+    assert bmap.loc[0, "liqs"] >= 1
+    assert bmap.loc[2, "liqs"] == 0
+    assert bmap.loc[2, "shortfall_hours"] < bmap.loc[0, "shortfall_hours"]
+    # Equity collateral eligibility has material value on OES ledger
+    omap = oes_df.set_index("scenario")
+    assert omap.loc["OES_2pct_25bp", "ret_pct"] > omap.loc["Equity_Ineligible", "ret_pct"]
+
+    # Optional guards (`use_vol_cap=True, use_liquidity_cap=True`) also run cleanly on shared context
+    opt_df, _ = th.run_theory_switching_comparison(write_outputs=False, use_vol_cap=True, use_liquidity_cap=True, ctx=ctx)
+    opt_primary = opt_df[opt_df["policy"] == "Theory_CostAmort"].iloc[0]
+    assert bool(opt_primary["use_vol_cap"]) is True and bool(opt_primary["use_liquidity_cap"]) is True
+    assert opt_primary["net_10m_y07_bp"] > 0.0 and opt_primary["oes_liqs"] == 0

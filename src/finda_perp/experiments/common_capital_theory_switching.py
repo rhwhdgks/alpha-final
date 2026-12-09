@@ -11,7 +11,8 @@ Implements two strictly causal, zero-free-threshold switching models grounded in
       c_out = c_in + r_BUIDL_t * (exact DTCC T+1 calendar days / 365)
     using raw completed-bar Parkinson vol (NO full-file median imputation, NO L2 snapshot leakage).
 
-Apples-to-apples comparison on identical `LiqCap15_DB20` (all policies starting flat
+Apples-to-apples comparison on the simplified primary baseline (`Fixed4 + Uniform15 + DB20`
+by default, with optional `use_vol_cap` / `use_liquidity_cap` ablations; all policies starting flat
 with 2% cash / 98% BUIDL at the NYSE close immediately preceding the first post-warmup
 decision date `2026-06-16`, i.e. flat anchor `2026-06-15 20:00 UTC` through `2026-11-20 21:00 UTC`,
 crypto leg fixed identically at `He et al.` symmetric `±c_in` built on the full panel prior to slicing):
@@ -490,42 +491,71 @@ def build_policy_panels(
     return out, diag
 
 
-def run_theory_switching_comparison(
+def _prepare_switching_context(
     directory: Path = OUT,
     cap_raw: Path = CAP_RAW,
-    write_outputs: bool = True,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Run apples-to-apples 5-policy comparison from first post-warmup NYSE close."""
+) -> dict:
+    """Load shared inputs and post-run capacity audit artifacts once for fast reuse."""
     crypto = load_crypto_inputs(END)
     equities = load_equity_inputs(END)
-    panels = {**crypto, **equities}
+    panels_vol = {**crypto, **equities}
+    panels_f4 = {s: p.assign(leverage=4.0) for s, p in panels_vol.items()}
     eq_syms = set(invested_equity_symbols())
-    all_perp_syms = sorted(f"{s}USDT" if s in eq_syms else s for s in panels)
+    all_perp_syms = sorted(f"{s}USDT" if s in eq_syms else s for s in panels_vol)
     eq_perp_syms = {f"{s}USDT" for s in eq_syms}
 
     # Strictly causal raw equity bars (zero full-file vol imputation, zero L2 snapshot dependency)
     raw_eq_bars = load_raw_causal_equity_perp_bars(eq_syms)
-    # Full bar_stats derived from `panels` symbols (used for LiqCap15 qvol & post-run capacity audit)
     bar_stats = _load_perp_bar_stats(all_perp_syms, eq_perp_syms)
-
-    # Causal LiqCap15 caps over full clock
-    caps_15 = build_causal_liquidity_caps(panels, eq_syms, bar_stats, target_aum_usd=10e6, pov_limit=0.15, max_cap=0.15)
-    base_capped_full = {s: p.assign(capital_cap=caps_15[s]) for s, p in panels.items()}
-
-    # Strictly causal post-May-16 Regular funding, 168h BUIDL APY, causal costs, causal OU
     eq_raw = {s: load_equity_carry_panel(s).set_index("time") for s in eq_syms}
-    full_clock = next(iter(base_capped_full.values())).index
+    full_clock = next(iter(panels_vol.values())).index
     r_buidl_7d = build_causal_buidl_7d_ann(full_clock)
-
-    c_in_map, c_out_map = build_causal_equity_cost_series(
-        base_capped_full, eq_syms, raw_eq_bars, caps_15, r_buidl_7d, target_aum_usd=10e6
-    )
-    all_eq_closes = _equity_closes({s: base_capped_full[s] for s in eq_syms})
+    all_eq_closes = _equity_closes({s: panels_vol[s] for s in eq_syms})
     ou_df, block_closes, block_state_map = build_causal_ou_estimates(
         eq_raw, eq_syms, r_buidl_7d, all_eq_closes, regime_start=EWMA_REGIME_START, min_pairs=30
     )
 
-    # First NYSE close where ALL 10 equities have valid causal OU, 20-session causal cost, and full 168h BUIDL
+    # Load post-run evaluation artifacts ONLY here (strictly outside signal/cap/cost construction)
+    _, books = _load_l2_snapshot(cap_raw / "l2_depth_snapshot.json")
+    share5_map = pd.read_csv(cap_raw / "close_hour_5m_share.csv").set_index("symbol")["med_5m_share"].to_dict()
+    sym_liq = pd.read_csv(directory / "capacity_symbol_liquidity.csv")
+    recent_scale_map = {
+        r.perp_symbol: (
+            float(r.recent_20d_1h_med_musd / r.hist_1h_qvol_med_musd)
+            if np.isfinite(r.recent_20d_1h_med_musd) and r.hist_1h_qvol_med_musd > 0
+            else 1.0
+        )
+        for r in sym_liq.itertuples(index=False)
+    }
+
+    return {
+        "panels_vol": panels_vol,
+        "panels_f4": panels_f4,
+        "eq_syms": eq_syms,
+        "raw_eq_bars": raw_eq_bars,
+        "bar_stats": bar_stats,
+        "eq_raw": eq_raw,
+        "full_clock": full_clock,
+        "r_buidl_7d": r_buidl_7d,
+        "all_eq_closes": all_eq_closes,
+        "ou_df": ou_df,
+        "block_closes": block_closes,
+        "block_state_map": block_state_map,
+        "books": books,
+        "share5_map": share5_map,
+        "recent_scale_map": recent_scale_map,
+    }
+
+
+def _resolve_eval_window(
+    all_eq_closes: pd.DatetimeIndex,
+    ou_df: pd.DataFrame,
+    r_buidl_7d: pd.Series,
+    c_in_map: dict[str, pd.Series],
+    c_out_map: dict[str, pd.Series],
+    eq_syms: set[str],
+) -> tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp]:
+    """Return `(first_valid_decision, eval_start_utc, end_close_utc)` strictly post-warmup."""
     valid_dates = []
     for ts in all_eq_closes:
         if ts < EWMA_REGIME_START:
@@ -541,19 +571,51 @@ def run_theory_switching_comparison(
         raise ValueError(f"Invalid first post-warmup index for {first_valid_decision}")
     eval_start_utc = all_eq_closes[pos_idx - 1] + HOUR  # flat anchor: 2026-06-15 20:00 UTC
     end_close_utc = all_eq_closes[-1] + HOUR            # terminal close: 2026-11-20 21:00 UTC
+    return first_valid_decision, eval_start_utc, end_close_utc
 
-    # Load post-run evaluation artifacts ONLY here (strictly outside signal/cap/cost construction)
-    _, books = _load_l2_snapshot(cap_raw / "l2_depth_snapshot.json")
-    share5_map = pd.read_csv(cap_raw / "close_hour_5m_share.csv").set_index("symbol")["med_5m_share"].to_dict()
-    sym_liq = pd.read_csv(directory / "capacity_symbol_liquidity.csv")
-    recent_scale_map = {
-        r.perp_symbol: (
-            float(r.recent_20d_1h_med_musd / r.hist_1h_qvol_med_musd)
-            if np.isfinite(r.recent_20d_1h_med_musd) and r.hist_1h_qvol_med_musd > 0
-            else 1.0
-        )
-        for r in sym_liq.itertuples(index=False)
-    }
+
+def run_theory_switching_comparison(
+    directory: Path = OUT,
+    cap_raw: Path = CAP_RAW,
+    write_outputs: bool = True,
+    use_vol_cap: bool = False,
+    use_liquidity_cap: bool = False,
+    rebalance_deadband: float = 0.20,
+    ctx: dict | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Run apples-to-apples 5-policy comparison from first post-warmup NYSE close.
+
+    Defaults to the parsimonious primary baseline (`Fixed4 + Uniform15 + DB20`), where
+    `Theory_CostAmort` already prices per-symbol market impact without stacking `VolOnly` or `LiqCap15`.
+    """
+    ctx = _prepare_switching_context(directory, cap_raw) if ctx is None else ctx
+    panels = ctx["panels_vol"] if use_vol_cap else ctx["panels_f4"]
+    eq_syms = ctx["eq_syms"]
+    raw_eq_bars = ctx["raw_eq_bars"]
+    bar_stats = ctx["bar_stats"]
+    eq_raw = ctx["eq_raw"]
+    full_clock = ctx["full_clock"]
+    r_buidl_7d = ctx["r_buidl_7d"]
+    all_eq_closes = ctx["all_eq_closes"]
+    ou_df = ctx["ou_df"]
+    block_closes = ctx["block_closes"]
+    block_state_map = ctx["block_state_map"]
+    books = ctx["books"]
+    share5_map = ctx["share5_map"]
+    recent_scale_map = ctx["recent_scale_map"]
+
+    if use_liquidity_cap:
+        caps_map = build_causal_liquidity_caps(panels, eq_syms, bar_stats, target_aum_usd=10e6, pov_limit=0.15, max_cap=0.15)
+    else:
+        caps_map = {s: pd.Series(0.15, index=full_clock) for s in panels}
+    base_capped_full = {s: p.assign(capital_cap=caps_map[s]) for s, p in panels.items()}
+
+    c_in_map, c_out_map = build_causal_equity_cost_series(
+        base_capped_full, eq_syms, raw_eq_bars, caps_map, r_buidl_7d, target_aum_usd=10e6
+    )
+    first_valid_decision, eval_start_utc, end_close_utc = _resolve_eval_window(
+        all_eq_closes, ou_df, r_buidl_7d, c_in_map, c_out_map, eq_syms
+    )
 
     sliced_clock = full_clock[full_clock >= eval_start_utc]
     token = buidl_hourly_return(sliced_clock)
@@ -589,11 +651,12 @@ def run_theory_switching_comparison(
             pol,
         )
         bk_usdt, ords_usdt = simulate_common_capital(
-            inp, eq_syms, no_yield, wire, buffer=0.02, cap=0.15, rebalance_deadband=0.20
+            inp, eq_syms, no_yield, wire, buffer=0.02, cap=0.15, rebalance_deadband=rebalance_deadband
         )
         np.testing.assert_allclose(bk_usdt[acct_cols].sum(axis=1), bk_usdt.nav, rtol=0.0, atol=1e-10)
         assert (bk_usdt.index[-1] + HOUR) == end_ts, "Ledger terminal hour mismatch"
         hourly_win = bk_usdt.loc[start_ts : end_ts - HOUR].copy()
+        usdt_ret_pct = float((hourly_win.nav.iloc[-1] - 1.0) * 100.0)
         rates_win = buidl_hourly_return(hourly_win.index)
         idle_inc = hourly_win.idle_accrual_base * rates_win
         margin_inc = hourly_win.margin_accrual_base * rates_win
@@ -623,12 +686,13 @@ def run_theory_switching_comparison(
             margin_yield_on=True,
             margin_yield_equities=True,
             custody_fee_hourly=custody_25bp_h,
-            rebalance_deadband=0.20,
+            rebalance_deadband=rebalance_deadband,
         )
         np.testing.assert_allclose(bk_oes[acct_cols].sum(axis=1), bk_oes.nav, rtol=0.0, atol=1e-10)
         oes_win = bk_oes.loc[start_ts : end_ts - HOUR]
         oes_ret_pct = float((oes_win.nav.iloc[-1] - 1.0) * 100.0)
         oes_liqs = int(oes_win["liquidations"].sum())
+        oes_shortfall_hours = int((oes_win["margin_shortfall"] > 1e-12).sum())
         oes_shortfall_cum_bp = float(oes_win["margin_shortfall"].sum() * 10_000.0)
 
         tr_df = _attach_bars(_window_orders(ords_usdt, start_ts, end_ts), bar_stats)
@@ -693,11 +757,15 @@ def run_theory_switching_comparison(
         summary_rows.append(
             {
                 "policy": pol,
+                "use_vol_cap": use_vol_cap,
+                "use_liquidity_cap": use_liquidity_cap,
+                "rebalance_deadband": rebalance_deadband,
                 "flat_anchor_utc": start_ts.isoformat(),
                 "first_decision_utc": first_valid_decision.isoformat(),
                 "end_utc": end_ts.isoformat(),
                 "sessions": len(benchmark) - 1,
                 "passive_pct": round(passive_return * 100.0, 4),
+                "usdt_pct": round(usdt_ret_pct, 4),
                 "buidl_pct": round(both_ret_pct, 4),
                 "oes_pct": round(oes_ret_pct, 4),
                 "pre_excess_bp": round(prem_bp, 2),
@@ -722,6 +790,7 @@ def run_theory_switching_comparison(
                 "p90_pov_10m_pct": round(p90_pov, 1),
                 "max_pov_10m_pct": round(max_pov, 1),
                 "oes_liqs": oes_liqs,
+                "oes_shortfall_hours": oes_shortfall_hours,
                 "oes_shortfall_cum_bp": round(oes_shortfall_cum_bp, 1),
                 "med_x_in_pct": round(th_diag["med_x_in_pct"], 2),
                 "med_x_out_pct": round(th_diag["med_x_out_pct"], 2),
@@ -737,23 +806,293 @@ def run_theory_switching_comparison(
     return summary_df, cap_df
 
 
+def run_parsimony_ablation(
+    directory: Path = OUT,
+    cap_raw: Path = CAP_RAW,
+    write_outputs: bool = True,
+    ctx: dict | None = None,
+) -> pd.DataFrame:
+    """Drop-one / parsimony ablation separating core controls (`DB20`, `Theory_CostAmort`) from optional guards (`VolOnly`, `LiqCap15`)."""
+    ctx = _prepare_switching_context(directory, cap_raw) if ctx is None else ctx
+    eq_syms = ctx["eq_syms"]
+    raw_eq_bars = ctx["raw_eq_bars"]
+    bar_stats = ctx["bar_stats"]
+    eq_raw = ctx["eq_raw"]
+    full_clock = ctx["full_clock"]
+    r_buidl_7d = ctx["r_buidl_7d"]
+    all_eq_closes = ctx["all_eq_closes"]
+    ou_df = ctx["ou_df"]
+    block_closes = ctx["block_closes"]
+    block_state_map = ctx["block_state_map"]
+    books = ctx["books"]
+    share5_map = ctx["share5_map"]
+    recent_scale_map = ctx["recent_scale_map"]
+
+    uniform_caps = {s: pd.Series(0.15, index=full_clock) for s in ctx["panels_f4"]}
+    caps_f4 = build_causal_liquidity_caps(ctx["panels_f4"], eq_syms, bar_stats, target_aum_usd=10e6, pov_limit=0.15, max_cap=0.15)
+    caps_vol = build_causal_liquidity_caps(ctx["panels_vol"], eq_syms, bar_stats, target_aum_usd=10e6, pov_limit=0.15, max_cap=0.15)
+
+    # Common evaluation window anchored by primary baseline
+    base_ref = {s: p.assign(capital_cap=uniform_caps[s]) for s, p in ctx["panels_f4"].items()}
+    cin_ref, cout_ref = build_causal_equity_cost_series(base_ref, eq_syms, raw_eq_bars, uniform_caps, r_buidl_7d, target_aum_usd=10e6)
+    _, eval_start_utc, _ = _resolve_eval_window(all_eq_closes, ou_df, r_buidl_7d, cin_ref, cout_ref, eq_syms)
+
+    sliced_clock = full_clock[full_clock >= eval_start_utc]
+    token = buidl_hourly_return(sliced_clock)
+    no_yield = pd.Series(0.0, index=sliced_clock)
+    wire = pd.Series(build_fedwire_hourly_mask(pd.Series(sliced_clock)), index=sliced_clock)
+    closes = _equity_closes({s: base_ref[s].loc[eval_start_utc:] for s in eq_syms})
+    token_nav = (1.0 + token).cumprod()
+    token_nav.index = sliced_clock + HOUR
+    benchmark = pd.concat([pd.Series([1.0], index=pd.DatetimeIndex([eval_start_utc])), token_nav.loc[closes + HOUR]])
+    start_ts, end_ts = benchmark.index[[0, -1]]
+    passive_return = float(benchmark.iloc[-1] - 1.0)
+    custody_25bp_h = float(np.expm1(np.log1p(0.0025) / HOURS_PER_YEAR))
+
+    specs = [
+        ("Primary_Simple (Fixed4 + Unif15 + DB20 + Theory)", ctx["panels_f4"], uniform_caps, 0.20, "Theory_CostAmort"),
+        ("Opt_LiqCap (Fixed4 + LiqCap15 + DB20 + Theory)", ctx["panels_f4"], caps_f4, 0.20, "Theory_CostAmort"),
+        ("Opt_VolOnly (VolOnly + Unif15 + DB20 + Theory)", ctx["panels_vol"], uniform_caps, 0.20, "Theory_CostAmort"),
+        ("Full_4Knob (VolOnly + LiqCap15 + DB20 + Theory)", ctx["panels_vol"], caps_vol, 0.20, "Theory_CostAmort"),
+        ("Drop_DB20 (Fixed4 + Unif15 + DB0 + Theory)", ctx["panels_f4"], uniform_caps, 0.00, "Theory_CostAmort"),
+        ("Drop_Theory (Fixed4 + Unif15 + DB20 + Exit0)", ctx["panels_f4"], uniform_caps, 0.20, "Exit_0_SymCrypto"),
+        ("Bare (Fixed4 + Unif15 + DB0 + Exit0)", ctx["panels_f4"], uniform_caps, 0.00, "Exit_0_SymCrypto"),
+    ]
+    rows: list[dict] = []
+    for label, pmap, cmap, db, pol in specs:
+        bmap = {s: p.assign(capital_cap=cmap[s]) for s, p in pmap.items()}
+        cim, com = build_causal_equity_cost_series(bmap, eq_syms, raw_eq_bars, cmap, r_buidl_7d, target_aum_usd=10e6)
+        inp, _ = build_policy_panels(bmap, eq_raw, eq_syms, r_buidl_7d, cim, com, ou_df, block_closes, block_state_map, eval_start_utc, pol)
+        bk0, ords0 = simulate_common_capital(inp, eq_syms, no_yield, wire, buffer=0.02, cap=0.15, rebalance_deadband=db)
+        hw = bk0.loc[start_ts : end_ts - HOUR]
+        rw = buidl_hourly_return(hw.index)
+        nb = hw.nav + (hw.idle_accrual_base * rw + hw.margin_accrual_base * rw).cumsum()
+        nb.index = hw.index + HOUR
+        cn = pd.concat([pd.Series([1.0], index=pd.DatetimeIndex([start_ts])), nb]).loc[benchmark.index]
+        buidl_r = float((cn.iloc[-1] - 1.0) * 100.0)
+        prem_bp = float((cn.iloc[-1] - 1.0 - passive_return) * 10_000.0)
+        tr = _attach_bars(_window_orders(ords0, start_ts, end_ts), bar_stats)
+        ev10 = _evaluate_aum(tr, 1.0, 10e6, "hist_1h", books, share5_map, recent_scale_map, 0.0, 0.7)
+        ev_l2 = _evaluate_aum(tr, 1.0, 10e6, "l2_sweep", books, share5_map, recent_scale_map, 0.0, 0.0)
+        be = _solve_target_aum(tr, 1.0, prem_bp, "hist_1h", books, share5_map, recent_scale_map, 0.0, 0.7) / 1e6
+        bk_o, _ = simulate_common_capital(
+            inp, eq_syms, token, wire, buffer=0.02, cap=0.15,
+            margin_haircut=0.02, margin_yield_on=True, margin_yield_equities=True,
+            custody_fee_hourly=custody_25bp_h, rebalance_deadband=db,
+        )
+        hwo = bk_o.loc[start_ts : end_ts - HOUR]
+        rows.append(
+            {
+                "config": label,
+                "buidl_pct": round(buidl_r, 4),
+                "oes_pct": round(float((hwo.nav.iloc[-1] - 1.0) * 100.0), 4),
+                "orders": len(tr),
+                "turnover_x": round(float((tr["spot_notional_nav"] + tr["perp_notional_nav"]).sum()), 2),
+                "extra_10m_y07_bp": round(ev10["extra_cost_bp_start_nav"], 2),
+                "net_10m_y07_bp": round(prem_bp - ev10["extra_cost_bp_start_nav"], 2),
+                "be_y07_musd": round(be, 2),
+                "net_10m_l2_bp": round(prem_bp - ev_l2["extra_cost_bp_start_nav"], 2),
+                "max_pov_10m_pct": round(ev10["max_1h_pov_pct"], 1),
+                "oes_shortfall_hours": int((hwo["margin_shortfall"] > 1e-12).sum()),
+                "oes_shortfall_cum_bp": round(float(hwo["margin_shortfall"].sum() * 10_000.0), 1),
+                "oes_liqs": int(hwo["liquidations"].sum()),
+            }
+        )
+    df = pd.DataFrame(rows)
+    if write_outputs:
+        directory.mkdir(parents=True, exist_ok=True)
+        df.to_csv(directory / "theory_switching_parsimony.csv", index=False)
+    return df
+
+
+def run_collateral_ladder(
+    directory: Path = OUT,
+    cap_raw: Path = CAP_RAW,
+    write_outputs: bool = True,
+    use_vol_cap: bool = False,
+    use_liquidity_cap: bool = False,
+    rebalance_deadband: float = 0.20,
+    ctx: dict | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Return `(ladder_df, buffer_df, oes_df)` for `Theory_CostAmort` on the specified baseline."""
+    ctx = _prepare_switching_context(directory, cap_raw) if ctx is None else ctx
+    panels = ctx["panels_vol"] if use_vol_cap else ctx["panels_f4"]
+    eq_syms = ctx["eq_syms"]
+    raw_eq_bars = ctx["raw_eq_bars"]
+    bar_stats = ctx["bar_stats"]
+    eq_raw = ctx["eq_raw"]
+    full_clock = ctx["full_clock"]
+    r_buidl_7d = ctx["r_buidl_7d"]
+    all_eq_closes = ctx["all_eq_closes"]
+    ou_df = ctx["ou_df"]
+    block_closes = ctx["block_closes"]
+    block_state_map = ctx["block_state_map"]
+    books = ctx["books"]
+    share5_map = ctx["share5_map"]
+    recent_scale_map = ctx["recent_scale_map"]
+
+    caps_map = (
+        build_causal_liquidity_caps(panels, eq_syms, bar_stats, target_aum_usd=10e6, pov_limit=0.15, max_cap=0.15)
+        if use_liquidity_cap
+        else {s: pd.Series(0.15, index=full_clock) for s in panels}
+    )
+    base_capped_full = {s: p.assign(capital_cap=caps_map[s]) for s, p in panels.items()}
+    c_in_map, c_out_map = build_causal_equity_cost_series(
+        base_capped_full, eq_syms, raw_eq_bars, caps_map, r_buidl_7d, target_aum_usd=10e6
+    )
+    _, eval_start_utc, _ = _resolve_eval_window(all_eq_closes, ou_df, r_buidl_7d, c_in_map, c_out_map, eq_syms)
+
+    sliced_clock = full_clock[full_clock >= eval_start_utc]
+    token = buidl_hourly_return(sliced_clock)
+    no_yield = pd.Series(0.0, index=sliced_clock)
+    wire = pd.Series(build_fedwire_hourly_mask(pd.Series(sliced_clock)), index=sliced_clock)
+    closes = _equity_closes({s: base_capped_full[s].loc[eval_start_utc:] for s in eq_syms})
+    token_nav = (1.0 + token).cumprod()
+    token_nav.index = sliced_clock + HOUR
+    benchmark = pd.concat([pd.Series([1.0], index=pd.DatetimeIndex([eval_start_utc])), token_nav.loc[closes + HOUR]])
+    start_ts, end_ts = benchmark.index[[0, -1]]
+    passive_pct = float((benchmark.iloc[-1] - 1.0) * 100.0)
+    custody_25bp_h = float(np.expm1(np.log1p(0.0025) / HOURS_PER_YEAR))
+
+    inp, _ = build_policy_panels(
+        base_capped_full, eq_raw, eq_syms, r_buidl_7d, c_in_map, c_out_map, ou_df,
+        block_closes, block_state_map, eval_start_utc, "Theory_CostAmort",
+    )
+    bk0, ords0 = simulate_common_capital(inp, eq_syms, no_yield, wire, buffer=0.02, cap=0.15, rebalance_deadband=rebalance_deadband)
+    hw = bk0.loc[start_ts : end_ts - HOUR]
+    rw = buidl_hourly_return(hw.index)
+    idle_i = hw.idle_accrual_base * rw
+    marg_i = hw.margin_accrual_base * rw
+    usdt_pre = float((hw.nav.iloc[-1] - 1.0) * 100.0)
+    idle_pre = float(((hw.nav + idle_i.cumsum()).iloc[-1] - 1.0) * 100.0)
+    both_pre = float(((hw.nav + (idle_i + marg_i).cumsum()).iloc[-1] - 1.0) * 100.0)
+    tr = _attach_bars(_window_orders(ords0, start_ts, end_ts), bar_stats)
+
+    bk_oes, ords_oes = simulate_common_capital(
+        inp, eq_syms, token, wire, buffer=0.02, cap=0.15,
+        margin_haircut=0.02, margin_yield_on=True, margin_yield_equities=True,
+        custody_fee_hourly=custody_25bp_h, rebalance_deadband=rebalance_deadband,
+    )
+    hwo = bk_oes.loc[start_ts : end_ts - HOUR]
+    oes_pre = float((hwo.nav.iloc[-1] - 1.0) * 100.0)
+    tr_oes = _attach_bars(_window_orders(ords_oes, start_ts, end_ts), bar_stats)
+
+    # Unconstrained 24/7 USDT cash ledger (zero yield, zero Fedwire lock, buffer=0 -> only equity T+1 remains)
+    wire_247 = pd.Series(True, index=sliced_clock)
+    bk_usdt247, ords_usdt247 = simulate_common_capital(
+        inp, eq_syms, no_yield, wire_247, buffer=0.0, cap=0.15, rebalance_deadband=rebalance_deadband
+    )
+    hw_u247 = bk_usdt247.loc[start_ts : end_ts - HOUR]
+    usdt247_pre = float((hw_u247.nav.iloc[-1] - 1.0) * 100.0)
+    tr_u247 = _attach_bars(_window_orders(ords_usdt247, start_ts, end_ts), bar_stats)
+
+    # 1) Collateral ladder (fixed-path counterfactual + unconstrained 24/7 USDT + on-ledger OES)
+    ladder_rows = [
+        {
+            "tier": "Passive_BUIDL",
+            "pre_ret_pct": round(passive_pct, 4),
+            "extra_10m_y07_pp": 0.0,
+            "net_10m_pct": round(passive_pct, 4),
+            "vs_passive_pp": 0.0,
+            "be_y07_musd": np.nan,
+            "liqs": 0,
+        }
+    ]
+    usdt_net10 = None
+    for tier, pre, tdf, liqs in [
+        ("USDT_Only_SamePath", usdt_pre, tr, int(hw["liquidations"].sum())),
+        ("USDT_24x7_NoWire", usdt247_pre, tr_u247, int(hw_u247["liquidations"].sum())),
+        ("BUIDL_Idle_Only", idle_pre, tr, int(hw["liquidations"].sum())),
+        ("BUIDL_Idle_And_Margin", both_pre, tr, int(hw["liquidations"].sum())),
+        ("BUIDL_OES_2pct_25bp", oes_pre, tr_oes, int(hwo["liquidations"].sum())),
+    ]:
+        c10_pp = _evaluate_aum(tdf, 1.0, 10e6, "hist_1h", books, share5_map, recent_scale_map, 0.0, 0.7)["extra_cost_bp_start_nav"] / 100.0
+        net10 = pre - c10_pp
+        if tier == "USDT_Only_SamePath":
+            usdt_net10 = net10
+        be = _solve_target_aum(tdf, 1.0, (pre - passive_pct) * 100.0, "hist_1h", books, share5_map, recent_scale_map, 0.0, 0.7) / 1e6
+        ladder_rows.append(
+            {
+                "tier": tier,
+                "pre_ret_pct": round(pre, 4),
+                "extra_10m_y07_pp": round(c10_pp, 4),
+                "net_10m_pct": round(net10, 4),
+                "vs_passive_pp": round(net10 - passive_pct, 4),
+                "be_y07_musd": round(be, 2),
+                "liqs": liqs,
+            }
+        )
+    ladder_df = pd.DataFrame(ladder_rows)
+    vs_u = (ladder_df["net_10m_pct"] - usdt_net10).round(4)
+    ladder_df["vs_usdt_pp"] = vs_u.where(vs_u.abs() > 1e-9, 0.0)
+
+    # 2) Buffer 0/2/5% sweep on OES ledger
+    buf_rows = []
+    for b in [0.0, 0.02, 0.05]:
+        bkb, _ = simulate_common_capital(
+            inp, eq_syms, token, wire, buffer=b, cap=0.15,
+            margin_haircut=0.02, margin_yield_on=True, margin_yield_equities=True,
+            custody_fee_hourly=custody_25bp_h, rebalance_deadband=rebalance_deadband,
+        )
+        wb = bkb.loc[start_ts : end_ts - HOUR]
+        buf_rows.append(
+            {
+                "buffer_pct": int(round(b * 100)),
+                "oes_ret_pct": round(float((wb.nav.iloc[-1] - 1.0) * 100.0), 4),
+                "shortfall_hours": int((wb["margin_shortfall"] > 1e-12).sum()),
+                "shortfall_cum_bp": round(float(wb["margin_shortfall"].sum() * 10_000.0), 1),
+                "liqs": int(wb["liquidations"].sum()),
+            }
+        )
+    buffer_df = pd.DataFrame(buf_rows)
+
+    # 3) OES friction & equity eligibility sensitivity (2% buffer)
+    oes_rows = []
+    for lbl, hc, cf, eq_el in [
+        ("Frictionless_OnLedger", 0.0, 0.0, True),
+        ("OES_2pct_25bp", 0.02, custody_25bp_h, True),
+        ("Equity_Ineligible", 0.02, custody_25bp_h, False),
+    ]:
+        bke, _ = simulate_common_capital(
+            inp, eq_syms, token, wire, buffer=0.02, cap=0.15,
+            margin_haircut=hc, margin_yield_on=True, margin_yield_equities=eq_el,
+            custody_fee_hourly=cf, rebalance_deadband=rebalance_deadband,
+        )
+        we = bke.loc[start_ts : end_ts - HOUR]
+        r_e = float((we.nav.iloc[-1] - 1.0) * 100.0)
+        oes_rows.append(
+            {
+                "scenario": lbl,
+                "ret_pct": round(r_e, 4),
+                "vs_passive_pp": round(r_e - passive_pct, 4),
+                "liqs": int(we["liquidations"].sum()),
+            }
+        )
+    oes_df = pd.DataFrame(oes_rows)
+
+    if write_outputs:
+        directory.mkdir(parents=True, exist_ok=True)
+        ladder_df.to_csv(directory / "theory_switching_collateral_ladder.csv", index=False)
+    return ladder_df, buffer_df, oes_df
+
+
 if __name__ == "__main__":
-    summary_df, cap_df = run_theory_switching_comparison()
-    print("=== Audited Post-Warmup 5-Policy Comparison (flat anchor 2026-06-15 20:00 UTC, first decision 2026-06-16) ===")
+    shared_ctx = _prepare_switching_context()
+    summary_df, cap_df = run_theory_switching_comparison(ctx=shared_ctx)
+    parsimony_df = run_parsimony_ablation(ctx=shared_ctx)
+    ladder_df, buffer_df, oes_df = run_collateral_ladder(ctx=shared_ctx)
+    print("=== Simplified Primary Baseline (Fixed4 + Uniform15 + DB20, 111 sessions) ===")
     cols = [
-        "policy", "sessions", "buidl_pct", "oes_pct", "pre_excess_bp", "extra_10m_y07_bp",
+        "policy", "sessions", "usdt_pct", "buidl_pct", "oes_pct", "pre_excess_bp", "extra_10m_y07_bp",
         "net_10m_y07_bp", "diff_exit0_10m_bp", "be_y07_musd", "net_10m_l2_bp", "be_l2_musd",
-        "n_pos_6models", "turnover_x", "enter_exit_x", "gross_neg_fr_bp", "deployed_pct",
-        "p90_pov_10m_pct", "oes_liqs", "med_x_in_pct", "med_x_out_pct",
+        "n_pos_6models", "turnover_x", "oes_shortfall_hours", "oes_liqs", "med_x_in_pct", "med_x_out_pct",
     ]
     print(summary_df[cols].to_string(index=False))
-    print("\n=== Full CI & Window Metadata ===")
-    print(
-        summary_df[
-            [
-                "policy", "flat_anchor_utc", "first_decision_utc", "end_utc", "passive_pct",
-                "net_10m_ci_lo_pp", "net_10m_ci_hi_pp", "diff_exit0_ci_lo_pp", "diff_exit0_ci_hi_pp",
-                "idle_int_bp", "margin_int_bp", "mdd_10m_pct", "oes_shortfall_cum_bp",
-            ]
-        ].to_string(index=False)
-    )
+    print("\n=== Parsimony / Drop-One Ablation ===")
+    print(parsimony_df.to_string(index=False))
+    print("\n=== 4-Tier USDT vs BUIDL Collateral Ladder ===")
+    print(ladder_df.to_string(index=False))
+    print("\n=== Buffer 0/2/5% (OES) ===")
+    print(buffer_df.to_string(index=False))
+    print("\n=== OES Eligibility Sensitivity ===")
+    print(oes_df.to_string(index=False))
