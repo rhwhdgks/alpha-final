@@ -49,12 +49,15 @@ $$\frac{1}{L} > a + m(1 + a) \iff L < \frac{1}{a + m(1 + a)}$$
 
 의사결정 시각 $t$에 관측 가능한 정보로 지연 구간 $\tau$ 내 최대 불리한 마크 상승률의 조건부 $(1-\alpha)$ 분위수 $a_{1-\alpha,t}(\tau)$를 추정해 대입하면 단일 계정의 확률적 레버리지 상한 경계가 된다(극단 가격변동 기반 선물 마진 설정의 고전적 틀은 Longin 1999 참조).
 
+- **최신 선행연구와의 수식 등가성 및 확장 범위 (`Krestenko et al., 2026`)**: 단일 포지션 자본 $D$ 중 담보 비중을 $\alpha = M/D$, 숏 명목을 $N = (1-\alpha)D$로 두면 $1/L = \alpha/(1-\alpha)$이므로, Krestenko et al.(2026, 식 15–16)의 생존 조건 $1 + a < \frac{1}{(1+m)(1-\alpha)}$는 본 식 $\frac{1}{L} > a + m(1+a)$와 대수적으로 완전히 동일하다(GBM 가정 불필요). 선행연구가 **단일 종목 · 무이자(0%) DeFi 담보**에서 하단 청산 방어($\alpha_L$)와 상단 리밸런싱 억제($\alpha_U$, 10~30bp 비용 하 포화)라는 **비대칭 제어**를 보인 반면, 본 연구는 동일한 청산 경계 위에서 **15종 공통 자본 · 이자부 BUIDL/OES 담보 · 미국주식 T+1 및 Fedwire 결제 지연**이 손익과 마진 부족을 얼마나 바꾸는지 실증한다. 또한 선행연구의 단일 자산 상단식(식 44–45)과 3시간 GBM/독립 부트스트랩 공식은 다종목 자본 재배분 및 미국주식 장외·주말 점프와 구조가 달라 그대로 대체하지 않는다.
+
 ### 본 식에서 주장할 수 없는 것 (Claim Guardrails)
 1. **브라운 운동 $\sigma\sqrt{\tau}$의 생존확률 보증 불가**: 휴일·장외시간·점프가 결제 지연 $\tau$와 겹치므로 일간 종가 변동성에 $\sqrt{\tau}$를 곱해 실제 $(1-\alpha)$ 생존확률을 보증할 수 없다(공통 자본 VolOnly의 미국 종가 MDD는 `−0.161%`지만 시간봉 표시 MDD는 `−9.589%`).
 2. **포트폴리오 최소 버퍼 $b^*$나 "최적 4배 · 2% 최적성" 도출 불가**: 계정 밖 현금은 청산 전에 입금돼야 효력이 있으며, 다종목 동시 마진콜·이전 순서·도착 시각·허용 부족확률을 모두 지정해야 포트폴리오 최적 버퍼를 정의할 수 있다.
 3. **실증에서의 정직한 보고 범위**:
    - 장기 6년 크립토 표본(`2,222일`)에서 `VolCap4`는 `Fixed4x` 대비 청산을 `42 → 10건`으로 줄인 **검증된 정책 파라미터**다.
-   - 15종 공통 자본 표본(`130세션`)에서는 `0% · 2% · 5%` 모두 청산 `0건`이었으며, `2%` 버퍼는 `0%` 대비 `−2.94bp`의 수익을 포기하고 예정 보충 부족 시간을 `1,042시간 → 26시간`으로 줄인 **유동성 부족-수익 교환관계의 비교 기준**이다.
+   - 초기 15종 공통 자본 표본(`130세션`, 대기이자 원장)에서는 `0% · 2% · 5%` 모두 청산 `0건`이었으며, `2%` 버퍼는 `0%` 대비 `−2.94bp`의 수익을 포기하고 예정 보충 부족 시간을 `1,044시간 → 26시간`으로 줄인 비교 기준이다.
+   - 최종 단순 주력 표본(`111세션`, `Fixed4 + Uniform15 + DB20 + Theory_CostAmort`, OES 원장)에서는 `0%` 버퍼에서 실제 강제청산 **1건**(부족 `1,809시간`, OES 수익 `1.9259%`)이 발생했으나, `2%` 버퍼는 청산을 `0건`으로 없애고 부족 시간을 `168시간`(−91%)으로 줄이며 수익도 `2.0474%`로 회복시켰다.
 
 ---
 
@@ -62,3 +65,4 @@ $$\frac{1}{L} > a + m(1 + a) \iff L < \frac{1}{a + m(1 + a)}$$
 - Kolb, R. W., Gay, G. D., & Hunter, W. C. (1985). *Liquidity Requirements for Financial Futures Investments*. Financial Analysts Journal.
 - Longin, F. M. (1999). *Optimal Margin Level in Futures Markets: Extreme Price Movements*. Journal of Futures Markets.
 - Financial Stability Board (2024). *Liquidity Preparedness for Margin and Collateral Calls: Final Report*.
+- Krestenko, A., Butov, M., Berezovskiy, R., & Bolotin, D. (2026). *Dynamic Collateral Control for Permissionless Spot Perpetual Basis Trading*. arXiv:2605.05089.
