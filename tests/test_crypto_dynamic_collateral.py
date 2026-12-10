@@ -251,3 +251,89 @@ def test_topup_only_flag_disables_two_leg_emergency_deleverage():
     empty_imp = _evaluate_crypto_impact_10m(ords_mix.iloc[0:0], bk_mix["nav"], {}, aum_usd=10e6)
     assert len(empty_imp["nav_net10"]) == len(bk_mix)
     assert np.isfinite(empty_imp["mdd_net10_pct"])
+
+
+def test_tiered_mmr_onledger_impact_and_isolated_emergency_lag():
+    """Verify official Binance tiered MMR continuity & values, strict bar-open impact causality, and isolated lag."""
+    from finda_perp.experiments.crypto_conference_validation import BINANCE_MMR_BRACKETS
+
+    # 1. Verify exact continuity of every official Binance tiered MMR bracket boundary + spot-check official values
+    for sym, br in BINANCE_MMR_BRACKETS.items():
+        for k in range(len(br) - 1):
+            cap_k, rate_k, cum_k = br[k]
+            _, rate_next, cum_next = br[k + 1]
+            if not np.isfinite(cap_k):
+                continue
+            mm_left = cap_k * rate_k - cum_k
+            mm_right = cap_k * rate_next - cum_next
+            assert mm_left == pytest.approx(mm_right, rel=1e-12), f"Discontinuity in {sym} tier {k}"
+    # Official Binance BTC $2M notional: 2,000,000 * 0.0065 - 1,500 = $11,500; XRP $2.5M notional: 5.0% tier
+    btc_mm_2m = next(2e6 * r - c for cap, r, c in BINANCE_MMR_BRACKETS["BTCUSDT"] if 2e6 <= cap)
+    xrp_rate_25m = next(r for cap, r, _ in BINANCE_MMR_BRACKETS["XRPUSDT"] if 2.5e6 <= cap)
+    assert btc_mm_2m == pytest.approx(11500.0, abs=1e-6)
+    assert xrp_rate_25m == pytest.approx(0.05, abs=1e-9)
+
+    # 2. Verify on-ledger $10M impact strict causality (mutating current bar qvol/vol_1h CANNOT alter bar-open fill)
+    # and `emergency_fill_lag_bars=1` delays ONLY 2-leg deleverage (NOT regular enter or immediate cash top_up).
+    idx = pd.date_range("2026-06-19 15:00Z", periods=8, freq="h")
+    p = pd.DataFrame(
+        {
+            "spot": 100.0, "perp": 100.0, "mark": 100.0, "mark_open": 100.0, "mark_high": 100.0,
+            "spot_value": 100.0, "perp_value": 100.0, "funding_cash_per_short_unit": 0.0, "dividend_per_unit": 0.0,
+            "enter": False, "exit": False, "trade": True, "rebalance": True, "leverage": 4.0,
+            "spot_fee": 0.001, "perp_fee": 0.001, "mmr": 0.005, "rf_h": 0.0, "alpha_lower": 0.14,
+            "qvol": 5e7, "qvol_prev": 5e7, "vol_1h": 0.01, "vol_1h_prev": 0.01,
+        },
+        index=idx,
+    )
+    p.loc[idx[1], "enter"] = True
+    p.loc[idx[2], ["mark", "spot_value", "perp_value"]] = 112.0  # breach at idx[2] close
+    p.loc[idx[3:], ["spot", "perp", "mark_open", "mark_high", "mark", "spot_value", "perp_value"]] = 112.0
+    wire = pd.Series([True, True, False, False, False, False, False, False], index=idx)
+    tok = pd.Series(0.0, index=idx)
+
+    bk_lag0, ords_lag0 = simulate_common_capital(
+        {"XRPUSDT": p}, set(), tok, wire, buffer=0.0, cap=0.25,
+        mmr_brackets=BINANCE_MMR_BRACKETS, aum_usd=10e6, on_ledger_impact_aum=10e6, impact_y=0.7,
+        crypto_fill_lag_bars=0, emergency_fill_lag_bars=0,
+    )
+    # Mutate idx[3] (emergency execution bar) contemporaneous qvol/vol_1h by 100x -> MUST NOT change idx[3] fill/margin!
+    p_mut = p.copy()
+    p_mut.loc[idx[3], "qvol"] = 5e5
+    p_mut.loc[idx[3], "vol_1h"] = 0.50
+    bk_mut, ords_mut = simulate_common_capital(
+        {"XRPUSDT": p_mut}, set(), tok, wire, buffer=0.0, cap=0.25,
+        mmr_brackets=BINANCE_MMR_BRACKETS, aum_usd=10e6, on_ledger_impact_aum=10e6, impact_y=0.7,
+        crypto_fill_lag_bars=0, emergency_fill_lag_bars=0,
+    )
+    assert bk_mut.loc[idx[3], "fees"] == pytest.approx(bk_lag0.loc[idx[3], "fees"], abs=1e-12)
+    assert bk_mut.loc[idx[3], "margin"] == pytest.approx(bk_lag0.loc[idx[3], "margin"], abs=1e-12)
+
+    bk_emlag1, ords_emlag1 = simulate_common_capital(
+        {"XRPUSDT": p}, set(), tok, wire, buffer=0.0, cap=0.25,
+        mmr_brackets=BINANCE_MMR_BRACKETS, aum_usd=10e6, on_ledger_impact_aum=10e6, impact_y=0.7,
+        crypto_fill_lag_bars=0, emergency_fill_lag_bars=1,
+    )
+    np.testing.assert_allclose(bk_lag0[ACCT_COLS].sum(axis=1), bk_lag0["nav"], rtol=0.0, atol=1e-10)
+    np.testing.assert_allclose(bk_emlag1[ACCT_COLS].sum(axis=1), bk_emlag1["nav"], rtol=0.0, atol=1e-10)
+    assert ords_lag0[ords_lag0["kind"] == "enter"]["fill_ts"].iloc[0] == idx[1]
+    assert ords_emlag1[ords_emlag1["kind"] == "enter"]["fill_ts"].iloc[0] == idx[1]
+    assert ords_lag0[ords_lag0["kind"] == "emergency_deleverage"]["fill_ts"].iloc[0] == idx[3]
+    assert ords_emlag1[ords_emlag1["kind"] == "emergency_deleverage"]["fill_ts"].iloc[0] == idx[4]
+
+    # With a small 0.5% cash buffer (insufficient alone to clear alpha_lower=14%),
+    # emergency_fill_lag_bars=1 must STILL execute immediate cash top_up at idx[3] and then deleverage at idx[4].
+    bk_tu_lag1, ords_tu_lag1 = simulate_common_capital(
+        {"XRPUSDT": p}, set(), tok, wire, buffer=0.005, cap=0.25,
+        mmr_brackets=BINANCE_MMR_BRACKETS, aum_usd=10e6, on_ledger_impact_aum=10e6, impact_y=0.7,
+        crypto_fill_lag_bars=0, emergency_fill_lag_bars=1,
+    )
+    assert bk_tu_lag1.loc[idx[3], "cash"] < bk_tu_lag1.loc[idx[2], "cash"]
+    assert ords_tu_lag1[ords_tu_lag1["kind"] == "emergency_deleverage"]["fill_ts"].iloc[0] == idx[4]
+
+    # Missing qvol_prev/vol_1h_prev when on_ledger_impact_aum > 0 must raise ValueError (no silent same-bar fallback)
+    with pytest.raises(ValueError, match="qvol_prev"):
+        simulate_common_capital(
+            {"XRPUSDT": p.drop(columns=["qvol_prev"])}, set(), tok, wire,
+            buffer=0.0, cap=0.25, on_ledger_impact_aum=10e6,
+        )

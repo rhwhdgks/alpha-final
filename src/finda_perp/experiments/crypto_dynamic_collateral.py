@@ -206,7 +206,7 @@ def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END)
         bar_stats[sym] = pd.DataFrame(
             {
                 "qvol": qvol_full.loc[clock],
-                "qvol_prev": qvol_full.shift(1).loc[clock].fillna(qvol_full.loc[clock]),
+                "qvol_prev": qvol_full.shift(1).loc[clock].fillna(1e7),
                 "vol_1h": v1h_full.loc[clock].fillna(0.005),
                 "vol_1h_prev": v1h_full.shift(1).loc[clock].fillna(0.005),
             },
@@ -311,23 +311,21 @@ def _evaluate_crypto_impact_10m(
         q_usd = notional_ledger * aum_usd
         # Fractional cost relative to pre-bar NAV (strictly before bar close)
         q_nav = notional_ledger / max(float(nav_prev.loc[ts]), 1e-9)
-        qvol = float(bs.at[ts, "qvol"])
-        v1h = float(bs.at[ts, "vol_1h"])
+        # Strictly causal prior-bar liquidity & volatility for bar-open orders (zero contemporaneous bar look-ahead)
+        qvol = float(bs.at[ts, "qvol_prev"])
+        v1h = float(bs.at[ts, "vol_1h_prev"])
         povs.append(q_usd / qvol * 100.0)
         if r.kind == "emergency_deleverage":
             n_emerg += 1
-            # Strictly conservative immediate 5m liquidity slice using min(qvol, prev) and max(vol, prev)
-            q_eff = min(qvol, float(bs.at[ts, "qvol_prev"])) / 12.0
-            v_eff = max(v1h, float(bs.at[ts, "vol_1h_prev"]))
-            imp = 0.0002 + y_coeff * v_eff * np.sqrt(q_usd / max(q_eff, 1.0)) * 1.5
+            q_eff = qvol / 12.0
+            imp = 0.0002 + y_coeff * v1h * np.sqrt(q_usd / max(q_eff, 1.0)) * 1.5
             c = q_nav * imp
             emerg_cost += c
             total_cost += c
             bar_costs[ts] = bar_costs.get(ts, 0.0) + c
         elif r.kind == "unwind":
-            q_eff = min(qvol, float(bs.at[ts, "qvol_prev"])) / 12.0
-            v_eff = max(v1h, float(bs.at[ts, "vol_1h_prev"]))
-            imp = 0.0001 + y_coeff * v_eff * np.sqrt(q_usd / max(q_eff, 1.0)) * 0.5
+            q_eff = qvol / 12.0
+            imp = 0.0001 + y_coeff * v1h * np.sqrt(q_usd / max(q_eff, 1.0)) * 0.5
             c = q_nav * imp
             total_cost += c
             bar_costs[ts] = bar_costs.get(ts, 0.0) + c
@@ -378,15 +376,10 @@ def _paired_block_bootstrap(
         ind = np.zeros(n_days, dtype=float)
         liqs = ords[ords["kind"] == "liquidation"]
         if len(liqs) > 0:
-            # Map intrabar/terminal `end = bar + 1h` timestamps cleanly back to the in-window event day
-            # so 23:00Z intrabar liquidations align with the day their NAV loss is booked (never dropped at end).
-            ts_s = pd.to_datetime(liqs["fill_ts"], utc=True)
-            mapped = ts_s.map(
-                lambda t: (t - pd.Timedelta(nanoseconds=1)).floor("D")
-                if (t > nav_a.index[-1] or (t.hour == 0 and t > nav_a.index[0]))
-                else t.floor("D")
-            )
-            ind[day_index.isin(mapped.unique())] = 1.0
+            # Intrabar liquidations stamp HH:59:59.999Z and open liquidations stamp HH:00:00Z,
+            # so floor('D') always aligns exactly with the UTC day where NAV loss is booked.
+            ldays = pd.to_datetime(liqs["fill_ts"], utc=True).dt.floor("D").unique()
+            ind[day_index.isin(ldays)] = 1.0
         return ind
 
     la = liq_day_indicator(ords_a)

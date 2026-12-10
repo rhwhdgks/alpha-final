@@ -12,10 +12,25 @@ from finda_perp.strategies.equity_carry_sim import next_equity_settlement_time
 
 
 class _Treasury:
-    def __init__(self, symbols, equities, buffer, margin_haircut=0.0, margin_yield_equities=True):
+    def __init__(
+        self,
+        symbols,
+        equities,
+        buffer,
+        margin_haircut=0.0,
+        margin_yield_equities=True,
+        mmr_brackets=None,
+        aum_usd=0.0,
+        on_ledger_impact_aum=0.0,
+        impact_y=0.7,
+    ):
         self.symbols = np.array(symbols)
         self.equity = np.array([s in equities for s in symbols])
         self.buffer = float(buffer)
+        self.mmr_brackets = mmr_brackets
+        self.aum_usd = float(aum_usd)
+        self.on_ledger_impact_aum = float(on_ledger_impact_aum)
+        self.impact_y = float(impact_y)
         # Apply OES haircut only to assets eligible for tokenized-treasury margin collateral.
         self.haircut = np.where(self.equity & (not margin_yield_equities), 0.0, float(margin_haircut))
         self.cash, self.token, self.broker = self.buffer, 1.0 - self.buffer, 0.0
@@ -69,7 +84,20 @@ class _Treasury:
             self.cash = min(liquid, self.buffer * nav)
             self.token = liquid - self.cash
 
-    def plan(self, eligible, exits, prices, fee, leverage, wire, cap, scale, reserved=0.0, rebalance_deadband=0.0):
+    def plan(
+        self,
+        eligible,
+        exits,
+        prices,
+        fee,
+        leverage,
+        wire,
+        cap,
+        scale,
+        reserved=0.0,
+        rebalance_deadband=0.0,
+        impact_ctx=None,
+    ):
         """Choose quantities once. Unfilled sales and future cash flows cannot finance buys."""
         spot, perp, mark = prices
         nav = self.nav(spot, perp)
@@ -111,6 +139,17 @@ class _Treasury:
                 rel_diff = np.where(open_resize, np.abs(planned - self.short) / np.maximum(self.short, 1e-18), np.inf)
                 planned[open_resize & (rel_diff < rebalance_deadband)] = np.nan
 
+        def _causal_impact_vec(dq_v):
+            if self.on_ledger_impact_aum <= 0.0 or impact_ctx is None:
+                return np.zeros_like(dq_v, dtype=float)
+            qv_prev, v1_prev = impact_ctx
+            is_cry = ~self.equity & (np.abs(dq_v) > 1e-15)
+            q_usd = np.abs(dq_v) * perp * self.on_ledger_impact_aum
+            sqrt_pov = np.sqrt(q_usd / np.maximum(qv_prev, 1.0))
+            imp_p = np.where(is_cry, 0.00005 + self.impact_y * np.maximum(v1_prev, 0.0) * sqrt_pov, 0.0)
+            imp_s = np.where(is_cry, 0.00005 + 0.5 * self.impact_y * np.maximum(v1_prev, 0.0) * sqrt_pov, 0.0)
+            return np.abs(dq_v) * (spot * imp_s + perp * imp_p)
+
         # A US equity sale cannot pay today's margin. Reserve unsettled proceeds
         # explicitly even when reducing a pair. Simultaneous increases share
         # the available budget by requested incremental cost, independently of symbol order.
@@ -118,7 +157,7 @@ class _Treasury:
             dq = q - self.short
             spot_out = np.where(self.equity, np.maximum(dq, 0) * spot, dq * spot)
             spot_trade_fee = np.where(self.equity & (dq < 0), 0, abs(dq) * spot * fee[0])
-            return spot_out + spot_trade_fee + abs(dq) * perp * fee[1] + q * unit_margin - effective
+            return spot_out + spot_trade_fee + abs(dq) * perp * fee[1] + _causal_impact_vec(dq) + q * unit_margin - effective
 
         mask = np.isfinite(planned) & ~exits
         need = np.where(mask, np.maximum(0, cost(planned)), 0)
@@ -132,8 +171,18 @@ class _Treasury:
                     d = q - old
                     spot_flow = d * spot[i] if d >= 0 or not self.equity[i] else 0
                     fee_s = abs(d) * spot[i] * fee[0][i] if d >= 0 or not self.equity[i] else 0
+                    imp_i = 0.0
+                    if self.on_ledger_impact_aum > 0.0 and impact_ctx is not None and (not self.equity[i]) and abs(d) > 1e-15:
+                        qv_prev, v1_prev = impact_ctx
+                        q_usd = abs(d) * perp[i] * self.on_ledger_impact_aum
+                        sqrt_pov = float(np.sqrt(q_usd / max(float(qv_prev[i]), 1.0)))
+                        v_i = max(float(v1_prev[i]), 0.0)
+                        imp_i = abs(d) * (
+                            spot[i] * (0.00005 + 0.5 * self.impact_y * v_i * sqrt_pov)
+                            + perp[i] * (0.00005 + self.impact_y * v_i * sqrt_pov)
+                        )
                     return (
-                        spot_flow + fee_s + abs(d) * perp[i] * fee[1][i] + q * unit_margin[i] - effective[i]
+                        spot_flow + fee_s + abs(d) * perp[i] * fee[1][i] + imp_i + q * unit_margin[i] - effective[i]
                     )
 
                 lo, hi = 0.0, planned[i]
@@ -151,6 +200,25 @@ class _Treasury:
         reserved_cost = np.where(np.isfinite(planned), np.maximum(0, cost(planned)), 0)
         return planned, reserved_cost
 
+    def maintenance_margin(self, risk, mmr):
+        """Return required maintenance margin in ledger units (tiered Binance brackets if configured, else flat mmr)."""
+        if self.mmr_brackets is None or self.aum_usd <= 0.0:
+            return self.short * risk * mmr
+        req = self.short * risk * mmr
+        for i in np.flatnonzero(self.short > 0):
+            sym = str(self.symbols[i])
+            br = self.mmr_brackets.get(sym)
+            if not br:
+                continue
+            notional_usd = float(self.short[i] * risk[i] * self.aum_usd)
+            mm_usd = notional_usd * float(mmr[i])
+            for cap_usd, rate, cum_usd in br:
+                if notional_usd <= cap_usd:
+                    mm_usd = max(0.0, notional_usd * rate - cum_usd)
+                    break
+            req[i] = mm_usd / self.aum_usd
+        return req
+
     def execute(
         self,
         planned,
@@ -167,6 +235,7 @@ class _Treasury:
         risk_floor,
         claims,
         terminal=False,
+        impact_ctx=None,
     ):
         rejected_mask = np.zeros(len(self.symbols), dtype=bool)
         spot, perp, mark = prices
@@ -185,6 +254,19 @@ class _Treasury:
         gross_posted = eff_posted / (1.0 - self.haircut[ids])
         new_lock = gross_posted - eff_posted
         fee_s, fee_p = abs(dq) * sp * fee[0][ids], abs(dq) * fp * fee[1][ids]
+        if self.on_ledger_impact_aum > 0.0 and impact_ctx is not None:
+            # Strictly causal: uses completed prior-bar liquidity/volatility only (zero future-within-bar look-ahead).
+            qv_prev, v1_prev = impact_ctx
+            is_cry = ~self.equity[ids]
+            if is_cry.any():
+                q_usd = abs(dq) * fp * self.on_ledger_impact_aum
+                qv_i = np.maximum(qv_prev[ids], 1.0)
+                v1_i = np.maximum(v1_prev[ids], 0.0)
+                sqrt_pov = np.sqrt(q_usd / qv_i)
+                imp_p = np.where(is_cry & (abs(dq) > 1e-15), 0.00005 + self.impact_y * v1_i * sqrt_pov, 0.0)
+                imp_s = np.where(is_cry & (abs(dq) > 1e-15), 0.00005 + 0.5 * self.impact_y * v1_i * sqrt_pov, 0.0)
+                fee_s = fee_s + abs(dq) * sp * imp_s
+                fee_p = fee_p + abs(dq) * fp * imp_p
         sale = np.where(self.equity[ids] & (dq < 0), -dq * sp - fee_s, 0)
         cost = dq * sp + fee_s + fee_p + gross_posted - (eff + old_lock) + sale
         # Release settled proceeds first. If auction gaps exhaust cash, iteratively
@@ -264,7 +346,8 @@ class _Treasury:
         return rejected_mask
 
     def liquidate(self, risk, mmr, t, when, close_auction, intrabar, flow, exposed=True):
-        failed = exposed & (self.short > 0) & (self.perp_equity(risk) <= self.short * risk * mmr)
+        mm_req = self.maintenance_margin(risk, mmr)
+        failed = exposed & (self.short > 0) & (self.perp_equity(risk) <= mm_req)
         for i in np.flatnonzero(failed):
             self.orders.append(
                 (
@@ -288,11 +371,18 @@ class _Treasury:
             flow["liquidations"] += 1
         return failed
 
-    def unwind(self, mask, spot, slip, t, when, settle, flow):
+    def unwind(self, mask, spot, slip, t, when, settle, flow, impact_ctx=None):
         pending = mask & (self.spot > 0) & (self.short == 0) & (self.unwind_at <= t)
         for i in np.flatnonzero(pending):
             gross = self.spot[i] * spot[i]
-            cost = gross * slip[i]
+            extra_imp = 0.0
+            if self.on_ledger_impact_aum > 0.0 and impact_ctx is not None and not self.equity[i]:
+                qv_prev, v1_prev = impact_ctx
+                q_usd = gross * self.on_ledger_impact_aum
+                q_eff = float(qv_prev[i]) / 12.0
+                v_eff = max(float(v1_prev[i]), 0.0)
+                extra_imp = 0.0001 + 0.5 * self.impact_y * v_eff * float(np.sqrt(q_usd / max(q_eff, 1.0)))
+            cost = gross * (slip[i] + extra_imp)
             if self.equity[i]:
                 self.pending[settle(i)] += gross - cost
             else:
@@ -330,11 +420,15 @@ class _Treasury:
         self.next_resize[(gap > 0) & (shortfall < 1e-12)] = t + 24
         flow["margin_shortfall"] += float(shortfall.sum())
 
-    def emergency_deleverage(self, active, prices, fees, leverage, alpha_lower, target_qty, t, decision, fill, interval, flow):
+    def emergency_deleverage(
+        self, active, prices, fees, leverage, alpha_lower, target_qty, t, decision, fill, interval, flow, impact_ctx=None
+    ):
         """Self-funding 24/7 crypto emergency reduction when collateral share breaches `alpha_lower` after `top_up`.
 
         Executes pre-planned causal reduction quantity `target_qty[i]` (decided at prior bar close)
         bounded by self-funding spot proceeds so NAV conservation and OES invariants hold exactly.
+        When `on_ledger_impact_aum > 0`, 5-minute spot+perp market impact is deducted directly from
+        the surviving isolated perp deposit (`new_dep`).
         """
         spot_p, perp_p, mark_p = prices
         spot_fee, perp_fee = fees
@@ -348,7 +442,6 @@ class _Treasury:
                 continue
             sp = float(spot_p[i])
             fp = float(perp_p[i])
-            mk = float(mark_p[i])
             sf_i = float(spot_fee[i])
             pf_i = float(perp_fee[i])
             eq_fp = float(self.deposit[i] + q_old * (self.entry[i] - fp))
@@ -360,7 +453,22 @@ class _Treasury:
             dq = q_old - q_new
             if dq <= 1e-15:
                 continue
-            fee_tot = dq * (sp * sf_i + fp * pf_i)
+
+            def _emerg_fee(d_qty: float) -> float:
+                base_f = d_qty * (sp * sf_i + fp * pf_i)
+                if self.on_ledger_impact_aum > 0.0 and impact_ctx is not None:
+                    # Strictly causal: completed prior-bar liquidity (qvol_prev/12) & vol_1h_prev only.
+                    qv_prev, v1_prev = impact_ctx
+                    q_usd = d_qty * fp * self.on_ledger_impact_aum
+                    q_eff = float(qv_prev[i]) / 12.0
+                    v_eff = max(float(v1_prev[i]), 0.0)
+                    sqrt_pov = float(np.sqrt(q_usd / max(q_eff, 1.0)))
+                    imp_p = 0.0001 + self.impact_y * v_eff * sqrt_pov
+                    imp_s = 0.0001 + 0.5 * self.impact_y * v_eff * sqrt_pov
+                    return base_f + d_qty * (sp * imp_s + fp * imp_p)
+                return base_f
+
+            fee_tot = _emerg_fee(dq)
             new_dep = eq_fp + dq * sp - fee_tot
             h_i = float(self.haircut[i])
             old_posted = float(self.posted_principal[i])
@@ -370,7 +478,7 @@ class _Treasury:
                 # any negative net proceeds (never fabricate NAV or raid locked token off-wire).
                 q_new = 0.0
                 dq = q_old
-                fee_tot = dq * (sp * sf_i + fp * pf_i)
+                fee_tot = _emerg_fee(dq)
                 new_dep = eq_fp + dq * sp - fee_tot
                 if self.cash + new_dep < -1e-12:
                     continue
@@ -382,8 +490,8 @@ class _Treasury:
                 self.entry[i] = 0.0
                 self.spot[i] = self.short[i] = 0.0
             else:
-                # If bar open gapped so sharply that the pre-planned partial reduction leaves
-                # non-positive deposit, skip rather than rewriting order size using open prices.
+                # If bar open gapped so sharply (or on-ledger 5m impact eroded proceeds) that the
+                # pre-planned partial reduction leaves non-positive deposit, skip rather than rewriting size.
                 if new_dep <= 0.0:
                     continue
                 # Scale OES principal down at least proportionally to surviving quantity q_new / q_old,
@@ -419,8 +527,13 @@ def simulate_common_capital(
     margin_yield_equities: bool = True,
     custody_fee_hourly: float = 0.0,
     crypto_fill_lag_bars: int = 0,
+    emergency_fill_lag_bars: int | None = None,
     rebalance_deadband: float = 0.0,
     emergency_deleverage_on: bool = True,
+    mmr_brackets: dict[str, list[tuple[float, float, float]]] | None = None,
+    aum_usd: float = 0.0,
+    on_ledger_impact_aum: float = 0.0,
+    impact_y: float = 0.7,
 ):
     """Start with NAV=1. Hourly output is end-of-bar, indexed by bar start (UTC).
 
@@ -428,12 +541,24 @@ def simulate_common_capital(
     presubmitted quantities clear together by phase. No cross-margin offsets.
     Optional OES parameters (`margin_haircut`, `margin_yield_on`, `margin_yield_equities`,
     `custody_fee_hourly`) model real on-ledger OES haircut lockups and net collateral yield.
-    `crypto_fill_lag_bars=1` shifts crypto fills by one additional hour (`decision_ts < fill_ts`).
+    `crypto_fill_lag_bars=1` shifts regular crypto fills by one additional hour (`decision_ts < fill_ts`).
+    `emergency_fill_lag_bars` independently delays emergency interventions (defaults to `crypto_fill_lag_bars`).
+    `mmr_brackets` + `aum_usd` enforce Binance tiered maintenance margin (`notional * rate - cum`).
+    `on_ledger_impact_aum > 0` embeds `$10M` square-root market impact directly into ledger fills & margin.
     """
+    emerg_lag = crypto_fill_lag_bars if emergency_fill_lag_bars is None else int(emergency_fill_lag_bars)
     if not panels or not 0 <= buffer < 1 or not 0 < cap <= 1:
         raise ValueError("Invalid common treasury parameters")
-    if not 0 <= margin_haircut < 1 or custody_fee_hourly < 0 or crypto_fill_lag_bars < 0 or not 0 <= rebalance_deadband < 1:
-        raise ValueError("Invalid OES, latency, or deadband parameters")
+    if (
+        not 0 <= margin_haircut < 1
+        or custody_fee_hourly < 0
+        or crypto_fill_lag_bars < 0
+        or emerg_lag < 0
+        or not 0 <= rebalance_deadband < 1
+        or aum_usd < 0
+        or on_ledger_impact_aum < 0
+    ):
+        raise ValueError("Invalid OES, latency, impact, or deadband parameters")
     symbols = sorted(panels)
     index = panels[symbols[0]].index
     if (
@@ -454,6 +579,10 @@ def simulate_common_capital(
         buffer,
         margin_haircut=margin_haircut,
         margin_yield_equities=margin_yield_equities,
+        mmr_brackets=mmr_brackets,
+        aum_usd=aum_usd,
+        on_ledger_impact_aum=on_ledger_impact_aum,
+        impact_y=impact_y,
     )
     eq = state.equity
 
@@ -498,12 +627,10 @@ def simulate_common_capital(
             received = state.short[j] * rate * price
             state.deposit[j] += received
             flow["funding"] += received
-            if (
-                state.deposit[j] + state.short[j] * (state.entry[j] - price)
-                <= state.short[j] * price * mmr[t, j]
-            ):
-                risk = mo[t].copy()
-                risk[j] = price
+            risk = mo[t].copy()
+            risk[j] = price
+            mm_j = state.maintenance_margin(risk, mmr[t])[j]
+            if state.deposit[j] + state.short[j] * (state.entry[j] - price) <= mm_j:
                 failed |= state.liquidate(
                     risk,
                     mmr[t],
@@ -541,19 +668,39 @@ def simulate_common_capital(
     rf = column("rf_h")
     if not np.allclose(rf, rf[:, [0]], rtol=0, atol=1e-10):
         raise ValueError("Mismatched risk-free paths")
+    if on_ledger_impact_aum > 0.0:
+        if any("qvol_prev" not in panels[s] or "vol_1h_prev" not in panels[s] for s in symbols):
+            raise ValueError("on_ledger_impact_aum > 0 requires explicit prior-bar qvol_prev and vol_1h_prev columns")
+        qvol_arr = column("qvol")
+        qvol_prev_arr = column("qvol_prev")
+        v1h_arr = column("vol_1h")
+        v1h_prev_arr = column("vol_1h_prev")
+        if not np.isfinite(qvol_arr + qvol_prev_arr + v1h_arr + v1h_prev_arr).all():
+            raise ValueError("on_ledger_impact_aum > 0 requires finite qvol/vol_1h panel columns")
+    else:
+        qvol_arr = qvol_prev_arr = v1h_arr = v1h_prev_arr = None
 
-    # Queue for crypto plans supporting 0-bar (bar t+1 open) or +1h lag (bar t+2 open)
+    # Separate queues so:
+    # - `crypto_queue` controls regular entry/exit/resize latency (`crypto_fill_lag_bars`),
+    # - `emerg_topup_queue` executes cash top-up immediately at t+1 open (never delayed by 2-leg lag),
+    # - `emerg_delev_queue` independently controls 2-leg emergency deleverage latency (`emergency_fill_lag_bars`).
     no_skip = np.zeros(len(symbols), dtype=bool)
     crypto_queue: deque = deque()
     for _ in range(crypto_fill_lag_bars + 1):
         crypto_queue.append(
-            (empty.copy(), 0.0, np.zeros(len(symbols)), index[0], no_skip.copy(), no_skip.copy(), empty.copy())
+            (empty.copy(), 0.0, np.zeros(len(symbols)), index[0], no_skip.copy())
         )
+    emerg_topup_queue: deque = deque([no_skip.copy()])
+    emerg_delev_queue: deque = deque()
+    for _ in range(emerg_lag + 1):
+        emerg_delev_queue.append((no_skip.copy(), empty.copy(), index[0]))
 
     for t, now in enumerate(index):
         end = now + one_hour
         wire = wire_flags[t]
         state.mature(now, wire)
+        # Strictly causal bar-open impact stats: completed prior bar only (`qvol_prev`, `vol_1h_prev`).
+        impact_ctx = (qvol_prev_arr[t], v1h_prev_arr[t]) if on_ledger_impact_aum > 0.0 else None
         flow = {
             "fees": 0.0,
             "funding": 0.0,
@@ -574,7 +721,7 @@ def simulate_common_capital(
         def stamps(ts):
             return [ts] * len(symbols)
 
-        state.unwind(~eq & tradable[t], spot[t], slip, t, now, settle, flow)
+        state.unwind(~eq & tradable[t], spot[t], slip, t, now, settle, flow, impact_ctx=impact_ctx)
         failed = state.liquidate(mo[t], mmr[t], t, now, close, False, flow)
         received = state.short * lump_funding[t]
         state.deposit += received
@@ -582,9 +729,9 @@ def simulate_common_capital(
         failed |= state.liquidate(mo[t], mmr[t], t, now, close, False, flow)
         failed |= book_events(t, False, now, close, flow)
 
-        crypto_plan, cash_floor_crypto, crypto_claims, plan_decision_ts, crypto_db_skip, crypto_emerg, emerg_qty = (
-            crypto_queue.popleft()
-        )
+        crypto_plan, cash_floor_crypto, crypto_claims, plan_decision_ts, crypto_db_skip = crypto_queue.popleft()
+        emerg_topup_sig = emerg_topup_queue.popleft()
+        crypto_emerg, emerg_qty, emerg_decision_ts = emerg_delev_queue.popleft()
         crypto_plan[
             failed
             | (state.spot > state.short)
@@ -605,40 +752,43 @@ def simulate_common_capital(
             intervals,
             cash_floor_crypto,
             crypto_claims,
+            impact_ctx=impact_ctx,
         )
         # Rescue & record margin shortfall on any open short whose resize was rejected
         if (rej_crypto & (state.short > 0)).any():
             state.top_up(rej_crypto & (state.short > 0), mo[t], lev[t], wire, t, flow)
 
-        # Krestenko §VIII.B lower-bound solvency intervention (armed at prior bar close with pre-planned `emerg_qty`):
-        # Fires as a live margin-guard check at bar open only if bar is tradable AND live opening collateral share
-        # still breaches `alpha_lower` (prevents unnecessary buffer drain if open already recovered).
-        # 1) Try zero-fee `top_up` from free cash (and token if wire open) immediately.
-        # 2) If still below `alpha_lower` after `top_up`, execute causal self-funding 24/7 spot+perp deleverage.
-        active_emerg = crypto_emerg & ~eq & tradable[t] & ~failed & (state.short > 0)
-        if active_emerg.any():
-            eq_open = state.perp_equity(mo[t])
-            sp_open = state.spot * spot[t]
-            denom_o = sp_open + np.maximum(eq_open, 0.0)
-            alpha_open = np.where(denom_o > 0.0, eq_open / np.maximum(denom_o, 1e-18), 1.0)
-            still_breached = active_emerg & (alpha_open < alpha_lower[t])
-            if still_breached.any():
-                state.top_up(still_breached & ~rej_crypto, mo[t], lev[t], wire, t, flow)
-                if emergency_deleverage_on:
-                    state.emergency_deleverage(
-                        still_breached,
-                        (spot[t], perp[t], mo[t]),
-                        fees,
-                        lev[t],
-                        alpha_lower[t],
-                        emerg_qty,
-                        t,
-                        stamps(plan_decision_ts),
-                        stamps(now),
-                        intervals,
-                        flow,
-                    )
-            active_emerg = still_breached
+        # Krestenko §VIII.B lower-bound solvency intervention:
+        # 1) Immediate zero-fee `top_up` from free cash (and token if wire open) on `emerg_topup_sig` (un-delayed).
+        # 2) If still below `alpha_lower` on `crypto_emerg`, execute 2-leg self-funding spot+perp deleverage
+        #    (which may be independently delayed by `emergency_fill_lag_bars`).
+        eq_open = state.perp_equity(mo[t])
+        sp_open = state.spot * spot[t]
+        denom_o = sp_open + np.maximum(eq_open, 0.0)
+        alpha_open = np.where(denom_o > 0.0, eq_open / np.maximum(denom_o, 1e-18), 1.0)
+        topup_breached = emerg_topup_sig & ~eq & tradable[t] & ~failed & (state.short > 0) & (alpha_open < alpha_lower[t])
+        if topup_breached.any():
+            state.top_up(topup_breached & ~rej_crypto, mo[t], lev[t], wire, t, flow)
+        delev_breached = crypto_emerg & ~eq & tradable[t] & ~failed & (state.short > 0) & (alpha_open < alpha_lower[t])
+        if delev_breached.any() and emergency_deleverage_on:
+            # Strictly isolate 2-leg deleverage lag: never trigger an extra top_up from a lagged deleverage signal.
+            state.emergency_deleverage(
+                delev_breached,
+                (spot[t], perp[t], mo[t]),
+                fees,
+                lev[t],
+                alpha_lower[t],
+                emerg_qty,
+                t,
+                stamps(emerg_decision_ts),
+                stamps(now),
+                intervals,
+                flow,
+                impact_ctx=impact_ctx,
+            )
+            # Re-check immediate open solvency in case on-ledger 5m impact eroded surviving deposit <= MM
+            failed |= state.liquidate(mo[t], mmr[t], t, now, close, False, flow)
+        active_emerg = topup_breached | delev_breached
 
         # Margin rescues have access to the cash buffer even when token transfer is shut.
         # Exclude symbols already topped up on rejection or emergency breach in this bar to avoid double-counting.
@@ -673,7 +823,9 @@ def simulate_common_capital(
         flow["idle_accrual_base"] = state.token
         flow["idle_yield"] = state.token * rates[t]
         state.token += flow["idle_yield"]
-        failed_high = state.liquidate(mh[t], mmr[t], t, end, close, True, flow)
+        failed_high = state.liquidate(
+            mh[t], mmr[t], t, end - datetime.timedelta(milliseconds=1), close, True, flow
+        )
         flow["margin_accrual_base"] = state.posted_principal.sum()
         flow["equity_margin_accrual_base"] = state.posted_principal[eq].sum()
         if margin_yield_on:
@@ -732,6 +884,7 @@ def simulate_common_capital(
                     | ((state.short > 0) & resize[k] & (k >= state.next_resize))
                 )
             )
+            plan_impact_ctx = (qvol_arr[t], v1h_arr[t]) if on_ledger_impact_aum > 0.0 else None
             next_plan, next_claims = state.plan(
                 buy,
                 sells,
@@ -743,6 +896,7 @@ def simulate_common_capital(
                 scale[k],
                 reserved.sum(),
                 rebalance_deadband=rebalance_deadband,
+                impact_ctx=plan_impact_ctx,
             )
             skipped_next_crypto = (
                 wire_flags[k] & buy & (state.short > 0) & ~np.isfinite(next_plan)
@@ -769,9 +923,10 @@ def simulate_common_capital(
             else:
                 emerg_next = no_skip.copy()
             # Binance 1h kline closes at end - 1ms (strictly before next bar open at `end`).
-            crypto_queue.append(
-                (next_plan, next_floor, next_claims, end - datetime.timedelta(milliseconds=1), skipped_next_crypto, emerg_next, emerg_target_q)
-            )
+            dec_ts = end - datetime.timedelta(milliseconds=1)
+            crypto_queue.append((next_plan, next_floor, next_claims, dec_ts, skipped_next_crypto))
+            emerg_topup_queue.append(emerg_next)
+            emerg_delev_queue.append((emerg_next, emerg_target_q, dec_ts))
 
         for i in np.flatnonzero(eq & (div[t] > 0) & (state.spot > 0)):
             amount = state.spot[i] * div[t, i]
@@ -806,7 +961,7 @@ def simulate_common_capital(
         if t == len(index) - 1:
             if np.any(eq & (state.spot > 0) & ~close):
                 raise ValueError("Equity inventory requires a tradable terminal close")
-            state.unwind(~eq | close, sv[t], slip, len(index) + 1, end, settle, flow)
+            state.unwind(~eq | close, sv[t], slip, len(index) + 1, end, settle, flow, impact_ctx=impact_ctx)
             terminal = np.where(state.short > 0, 0.0, np.nan)
             state.execute(
                 terminal,
@@ -823,6 +978,7 @@ def simulate_common_capital(
                 0,
                 np.zeros(len(symbols)),
                 terminal=True,
+                impact_ctx=impact_ctx,
             )
             if not (np.allclose(state.short, 0.0, atol=1e-11) and np.allclose(state.spot, 0.0, atol=1e-11)):
                 raise ArithmeticError("Residual open inventory after terminal close-out")
