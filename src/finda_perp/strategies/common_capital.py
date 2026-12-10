@@ -330,6 +330,81 @@ class _Treasury:
         self.next_resize[(gap > 0) & (shortfall < 1e-12)] = t + 24
         flow["margin_shortfall"] += float(shortfall.sum())
 
+    def emergency_deleverage(self, active, prices, fees, leverage, alpha_lower, target_qty, t, decision, fill, interval, flow):
+        """Self-funding 24/7 crypto emergency reduction when collateral share breaches `alpha_lower` after `top_up`.
+
+        Executes pre-planned causal reduction quantity `target_qty[i]` (decided at prior bar close)
+        bounded by self-funding spot proceeds so NAV conservation and OES invariants hold exactly.
+        """
+        spot_p, perp_p, mark_p = prices
+        spot_fee, perp_fee = fees
+        for i in np.flatnonzero(active & ~self.equity & (self.short > 0)):
+            q_old = float(self.short[i])
+            eq_mk = float(self.deposit[i] + q_old * (self.entry[i] - mark_p[i]))
+            spot_val = q_old * float(spot_p[i])
+            denom_alpha = spot_val + max(eq_mk, 0.0)
+            alpha_cur = eq_mk / denom_alpha if denom_alpha > 0.0 else 0.0
+            if alpha_cur >= float(alpha_lower[i]):
+                continue
+            sp = float(spot_p[i])
+            fp = float(perp_p[i])
+            mk = float(mark_p[i])
+            sf_i = float(spot_fee[i])
+            pf_i = float(perp_fee[i])
+            eq_fp = float(self.deposit[i] + q_old * (self.entry[i] - fp))
+            # Execute strictly causal pre-planned reduction `target_qty[i]` (decided at prior bar close)
+            # without peeking at bar `t` open prices/leverage to size the order.
+            if not np.isfinite(target_qty[i]):
+                continue
+            q_new = max(0.0, min(q_old, float(target_qty[i])))
+            dq = q_old - q_new
+            if dq <= 1e-15:
+                continue
+            fee_tot = dq * (sp * sf_i + fp * pf_i)
+            new_dep = eq_fp + dq * sp - fee_tot
+            h_i = float(self.haircut[i])
+            old_posted = float(self.posted_principal[i])
+            old_lock = float(self.haircut_lock[i])
+            if q_new <= 1e-12:
+                # Full close-out (pre-planned at prior bar close): only execute if free cash covers
+                # any negative net proceeds (never fabricate NAV or raid locked token off-wire).
+                q_new = 0.0
+                dq = q_old
+                fee_tot = dq * (sp * sf_i + fp * pf_i)
+                new_dep = eq_fp + dq * sp - fee_tot
+                if self.cash + new_dep < -1e-12:
+                    continue
+                self.token += old_lock
+                self.haircut_lock[i] = 0.0
+                self.posted_principal[i] = 0.0
+                self.cash = max(0.0, self.cash + new_dep)
+                self.deposit[i] = 0.0
+                self.entry[i] = 0.0
+                self.spot[i] = self.short[i] = 0.0
+            else:
+                # If bar open gapped so sharply that the pre-planned partial reduction leaves
+                # non-positive deposit, skip rather than rewriting order size using open prices.
+                if new_dep <= 0.0:
+                    continue
+                # Scale OES principal down at least proportionally to surviving quantity q_new / q_old,
+                # cap by post-PnL equity / (1 - h), and never exceed existing haircut_lock.
+                surv_posted = min(
+                    old_posted * (q_new / q_old),
+                    max(0.0, eq_fp) / max(1.0 - h_i, 1e-12),
+                )
+                new_lock = min(old_lock, surv_posted * h_i)
+                self.token += old_lock - new_lock
+                self.haircut_lock[i] = new_lock
+                self.posted_principal[i] = surv_posted
+                self.deposit[i] = new_dep
+                self.entry[i] = fp
+                self.spot[i] = self.short[i] = q_new
+                self.next_resize[i] = t + int(interval[i])
+            flow["fees"] += fee_tot
+            self.orders.append(
+                (decision[i], fill[i], self.symbols[i], "emergency_deleverage", dq, sp, fp, q_old, q_new)
+            )
+
 
 def simulate_common_capital(
     panels,
@@ -345,6 +420,7 @@ def simulate_common_capital(
     custody_fee_hourly: float = 0.0,
     crypto_fill_lag_bars: int = 0,
     rebalance_deadband: float = 0.0,
+    emergency_deleverage_on: bool = True,
 ):
     """Start with NAV=1. Hourly output is end-of-bar, indexed by bar start (UTC).
 
@@ -446,6 +522,12 @@ def simulate_common_capital(
     cap_grid = np.column_stack([panels[s].get("capital_cap", pd.Series(float(cap), index=index)) for s in symbols])
     if not (np.isfinite(cap_grid) & (cap_grid >= 0) & (cap_grid <= 1)).all():
         raise ValueError("Invalid per-symbol capital cap")
+    alpha_lower = np.column_stack([panels[s].get("alpha_lower", pd.Series(0.0, index=index)) for s in symbols])
+    if not (np.isfinite(alpha_lower) & (alpha_lower >= 0) & (alpha_lower < 1)).all():
+        raise ValueError("Invalid lower solvency collateral threshold alpha_lower")
+    has_alpha_lower = bool((alpha_lower > 0.0).any())
+    if has_alpha_lower and any("mark_open" not in panels[s] for j, s in enumerate(symbols) if (alpha_lower[:, j] > 0.0).any()):
+        raise ValueError("alpha_lower requires explicit mark_open column to avoid look-ahead from close mark")
     div = column("dividend_per_unit")
     rates_raw = token_hourly.to_numpy(dtype=float)
     rates = rates_raw - float(custody_fee_hourly)
@@ -464,7 +546,9 @@ def simulate_common_capital(
     no_skip = np.zeros(len(symbols), dtype=bool)
     crypto_queue: deque = deque()
     for _ in range(crypto_fill_lag_bars + 1):
-        crypto_queue.append((empty.copy(), 0.0, np.zeros(len(symbols)), index[0], no_skip.copy()))
+        crypto_queue.append(
+            (empty.copy(), 0.0, np.zeros(len(symbols)), index[0], no_skip.copy(), no_skip.copy(), empty.copy())
+        )
 
     for t, now in enumerate(index):
         end = now + one_hour
@@ -498,7 +582,9 @@ def simulate_common_capital(
         failed |= state.liquidate(mo[t], mmr[t], t, now, close, False, flow)
         failed |= book_events(t, False, now, close, flow)
 
-        crypto_plan, cash_floor_crypto, crypto_claims, plan_decision_ts, crypto_db_skip = crypto_queue.popleft()
+        crypto_plan, cash_floor_crypto, crypto_claims, plan_decision_ts, crypto_db_skip, crypto_emerg, emerg_qty = (
+            crypto_queue.popleft()
+        )
         crypto_plan[
             failed
             | (state.spot > state.short)
@@ -524,9 +610,39 @@ def simulate_common_capital(
         if (rej_crypto & (state.short > 0)).any():
             state.top_up(rej_crypto & (state.short > 0), mo[t], lev[t], wire, t, flow)
 
+        # Krestenko §VIII.B lower-bound solvency intervention (armed at prior bar close with pre-planned `emerg_qty`):
+        # Fires as a live margin-guard check at bar open only if bar is tradable AND live opening collateral share
+        # still breaches `alpha_lower` (prevents unnecessary buffer drain if open already recovered).
+        # 1) Try zero-fee `top_up` from free cash (and token if wire open) immediately.
+        # 2) If still below `alpha_lower` after `top_up`, execute causal self-funding 24/7 spot+perp deleverage.
+        active_emerg = crypto_emerg & ~eq & tradable[t] & ~failed & (state.short > 0)
+        if active_emerg.any():
+            eq_open = state.perp_equity(mo[t])
+            sp_open = state.spot * spot[t]
+            denom_o = sp_open + np.maximum(eq_open, 0.0)
+            alpha_open = np.where(denom_o > 0.0, eq_open / np.maximum(denom_o, 1e-18), 1.0)
+            still_breached = active_emerg & (alpha_open < alpha_lower[t])
+            if still_breached.any():
+                state.top_up(still_breached & ~rej_crypto, mo[t], lev[t], wire, t, flow)
+                if emergency_deleverage_on:
+                    state.emergency_deleverage(
+                        still_breached,
+                        (spot[t], perp[t], mo[t]),
+                        fees,
+                        lev[t],
+                        alpha_lower[t],
+                        emerg_qty,
+                        t,
+                        stamps(plan_decision_ts),
+                        stamps(now),
+                        intervals,
+                        flow,
+                    )
+            active_emerg = still_breached
+
         # Margin rescues have access to the cash buffer even when token transfer is shut.
-        # Exclude symbols already topped up on rejection in this bar to avoid double-counting shortfall.
-        due = (t >= state.next_resize) & (state.short > 0) & ~rej_crypto
+        # Exclude symbols already topped up on rejection or emergency breach in this bar to avoid double-counting.
+        due = (t >= state.next_resize) & (state.short > 0) & ~rej_crypto & ~active_emerg
         active_crypto_skip = due & crypto_db_skip & ~failed
         no_gap_crypto_skip = active_crypto_skip & (
             state.short * mo[t] / lev[t] <= state.perp_equity(mo[t]) + 1e-12
@@ -581,7 +697,9 @@ def simulate_common_capital(
                     hl_sum = float(state.haircut_lock[elig_mask].sum())
                     if hl_sum > 0.0:
                         take_hl = min(hl_sum, rem)
-                        state.haircut_lock[elig_mask] -= state.haircut_lock[elig_mask] * (take_hl / hl_sum)
+                        hl_ded = state.haircut_lock[elig_mask] * (take_hl / hl_sum)
+                        state.haircut_lock[elig_mask] -= hl_ded
+                        state.posted_principal[elig_mask] = np.maximum(0.0, state.posted_principal[elig_mask] - hl_ded)
                         rem -= take_hl
                 if rem > 1e-15:
                     elig_mask = np.ones(len(symbols), dtype=bool) if margin_yield_equities else ~eq
@@ -589,7 +707,9 @@ def simulate_common_capital(
                     if dep_sum > 0.0:
                         take_dep = min(dep_sum, rem)
                         pos_dep = np.where(elig_mask, np.maximum(0.0, state.deposit), 0.0)
-                        state.deposit -= pos_dep * (take_dep / dep_sum)
+                        dep_ded = pos_dep * (take_dep / dep_sum)
+                        state.deposit -= dep_ded
+                        state.posted_principal = np.maximum(0.0, state.posted_principal - dep_ded)
                         rem -= take_dep
         equity_plan[failed_late | failed_high] = np.nan
 
@@ -630,9 +750,27 @@ def simulate_common_capital(
                 else no_skip.copy()
             )
             next_floor = buffer * state.nav(prices[0], prices[1])
+            # Strictly causal Krestenko §VIII.B lower-bound check & target qty at bar t close (`mark[t]`, `sv[t]`, `pv[t]`)
+            emerg_target_q = empty.copy()
+            if has_alpha_lower:
+                eq_close = state.perp_equity(mark[t])
+                sp_close = state.spot * sv[t]
+                denom_c = sp_close + np.maximum(eq_close, 0.0)
+                alpha_close = np.where(denom_c > 0.0, eq_close / np.maximum(denom_c, 1e-18), 1.0)
+                emerg_next = ~eq & (state.short > 0) & (alpha_lower[k] > 0.0) & (alpha_close < alpha_lower[k]) & ~sells
+                for i_em in np.flatnonzero(emerg_next):
+                    q_c = float(state.short[i_em])
+                    eq_p = float(state.deposit[i_em] + q_c * (state.entry[i_em] - pv[t, i_em]))
+                    net_u = sv[t, i_em] * (1.0 - sf[k, i_em]) - pv[t, i_em] * pf[k, i_em]
+                    req_u = max(0.0, mark[t, i_em] / lev[k, i_em] + mark[t, i_em] - pv[t, i_em])
+                    den_u = req_u + net_u
+                    num_u = eq_p + q_c * net_u
+                    emerg_target_q[i_em] = 0.0 if (den_u <= 0.0 or num_u <= 0.0) else min(q_c, num_u / den_u)
+            else:
+                emerg_next = no_skip.copy()
             # Binance 1h kline closes at end - 1ms (strictly before next bar open at `end`).
             crypto_queue.append(
-                (next_plan, next_floor, next_claims, end - datetime.timedelta(milliseconds=1), skipped_next_crypto)
+                (next_plan, next_floor, next_claims, end - datetime.timedelta(milliseconds=1), skipped_next_crypto, emerg_next, emerg_target_q)
             )
 
         for i in np.flatnonzero(eq & (div[t] > 0) & (state.spot > 0)):

@@ -1,8 +1,24 @@
 # 크립토·미국주식 무기한선물 캐리와 국채토큰 담보
 
-크립토와 미국주식·ETF에서 현물 롱·무기한선물 숏 캐리를 운용한다. **고정 배율·VolOnly·쏠림 조절을 적용했을 때, 국채토큰 담보와 현금 버퍼가 비용 후 수익, 자금 부족, 청산 위험을 어떻게 바꾸는가?** 같은 주문에서 발생하는 담보 이자와, 현금 가용성이 체결을 바꾸면서 생기는 손익을 각각 측정한다.
+크립토와 미국주식·ETF에서 현물 롱·무기한선물 숏 캐리를 운용한다. **동적 담보 제어·현금 버퍼·국채토큰(OES) 담보를 결합했을 때, 비용 후 수익, 자금 부족, 강제청산 위험이 어떻게 달라지는가?**
 
-## 공통 자본으로 동시에 운용한 결과
+## 크립토 5종 동적 담보 제어 (`2024-04 ~ 2026-10` 본표본 · `5%` 버퍼)
+
+크립토 5종(`BTC · ETH · SOL · XRP · DOGE`) 공통 자본 원장에 `Krestenko et al. (2026)`의 공표 위험예산(180일 마크 변동성 · 1.5배 스트레스 · 상단 청산예산 `0.1%` · 하단 경보 `3시간 · 0.01%`)을 추가 튜닝 없이 적용하고, 하단 위반 시 **현금 버퍼 보충 → 부족 시 현물 매도·숏 축소(24/7 자가충당 비상감액)**를 결합했다. 국채 금리는 전 구간 `max(DTB3 - 20bp, 0)` 프록시를 사용하며 OES 헤어컷 `2%` · 연 수탁비 `25bp` · 초기 `$10M` 복리 시장충격을 반영했다. 크립토 전용 **`5%` 현금 버퍼**는 실제 BUIDL 출시 이전 구간(`2021-04 ~ 2024-03`, 사전 그리드 `1d_AlphaL` 1위 `7.55%` · 청산 `2건` · 순MDD `-2.21%`)을 근거로 재선정해 본표본(`2024-04 ~ 2026-10`, 2.59년)에 적용했으며, 본표본 열람 후 버퍼를 재검토한 이력을 감안해 `{0, 2, 5, 7.5, 10}%` 전 구간 표를 함께 보고한다. [상세 실증 표·메커니즘 분해·부트스트랩](docs/executive_summary.md#크립토-5종-동적-담보-제어-krestenko-et-al-2026--oes--5-버퍼) · [재현 노트북](notebooks/04_crypto_dynamic_collateral_krestenko.ipynb)
+
+| 본표본 (`2024-04 ~ 2026-10`, 2.59년 · `5%` 버퍼 · 패시브 `3.99%`) | USDT 도입 전 (`$10M`) | OES 도입 후 (`$10M`) | 패시브 대비 | USDT 대비 | 충격 후 순MDD | 모형 청산 | 비상감액 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 고정 4배 (`Fixed_4x`) | 2.25% | 3.61% | -0.37%p | +1.36%p | -0.99% | 6건 | 0회 |
+| 사전 인과 고정 (`PriorWin_Fixed_Causal`, 2.68배) | 2.13% | 4.02% | +0.03%p | +1.89%p | -0.76% | 2건 | 0회 |
+| 구간평균 사후 고정 (`Equal_Fixed_InWindow`, 3.11배) | 2.25% | 4.11% | +0.12%p | +1.86%p | -0.44% | 3건 | 0회 |
+| `Krestenko_Fedwire` (하단 비상감액 없음) | 1.68% | 3.43% | -0.56%p | +1.75%p | -0.98% | 5건 | 0회 |
+| **`Krestenko_Fedwire_AlphaL` (주력)** | **2.39%** | **4.14%** | **+0.16%p** | **+1.76%p** | **-0.19%** | **0건** | **32회** |
+| **`Krestenko_1d_AlphaL` (24시간 기준모형)** | **2.53%** | **4.25%** | **+0.26%p** | **+1.72%p** | **-0.18%** | **1건** | **17회** |
+
+- **메커니즘 분해 & 통계 검정**: 동일 `5%` 버퍼에서 하단 위반 시 현금 보충만 허용(`TopUpOnly`)하면 `Fedwire` 청산이 `5건 → 4건`, `1d`는 `4건 → 3건`에 그치지만, 2레그 자가충당 비상감액(`AlphaL`)을 켜면 **`0건` / `1건`**으로 줄어든다. 5일 짝 블록 부트스트랩(5,000회)에서 `Fedwire_AlphaL − Fedwire`는 연 **`+0.72%p`**(`[+0.05, +1.71]`) · 청산일 **`-5.0일`**(`[-10.0, -1.0]`), `1d_AlphaL − Fixed_4x`는 연 **`+0.64%p`**(`[+0.01, +1.63]`) · 청산일 **`-5.0일`**(`[-10.0, -1.0]`)으로 유의했다.
+- **버퍼 & 시기 분해**: 본표본 `0% → 5%` 버퍼 확대의 현금 기회비용 증가는 연 **`14~15bp`**인 반면 충격 후 순MDD는 **`-1.68% → -0.18~-0.19%`**로 축소됐다(`1d_AlphaL`은 `2~10%` 구간에서 완만하게 유지되고, `Fedwire_AlphaL`은 `2% → 5%`에서 순MDD `-2.08% → -0.19%`·청산 `2 → 0건`으로 크게 개선된 뒤 `5~7.5%`에서 안정). 펀딩 침체기인 `Era3` (`2025-11 ~ 2026-10`)에서는 패시브(`3.50%`)보다 낮았으나(`2.71%`), USDT 캐리(`0.73%`) 대비 **`+1.98%p`** 하방을 방어했다. 사전 위기 부록(`2021-04 ~ 2024-03`, 3.00년)에서는 `Fixed_4x` 청산 `27건`을 `1~2건`으로 줄이면서 연 `5.93~7.55%`를 기록했다.
+
+## 공통 자본으로 동시에 운용한 결과 (2026년 15종 주식+크립토 확장)
 
 크립토 5종과 미국주식·ETF 10종의 현선물 캐리가 하나의 공통 자본에서 주문을 내도록 구현했다. 거래소 자유 현금 목표는 전체 NAV의 2%다. 2026년 5월 18일~11월 20일 미국 종가 기준 130세션 모의 성과(전 경로 청산 0건, 동일 주문 고정경로 BUIDL 대기+증거금 이자 적용)는 아래와 같다. [통합 원장 결과와 OES 민감도](docs/executive_summary.md#주문-시점의-공통-자본-원장)
 
@@ -69,6 +85,7 @@ finda-perp-collateral/
 │       ├── common_capital_liquidity_cap.py      # 인과 유동성 비례 상한 · 20% 무거래 구간 2×2 용량 확장 분해
 │       ├── common_capital_exit_hysteresis.py    # 대칭 비용 밴드 청산(`Exit_SymBand`) $10M 용량·위험 검증
 │       ├── common_capital_theory_switching.py   # 채권금리·거래비용·평균회귀 기반 동적 전환 경계(`Theory_CostAmort`)
+│       ├── crypto_dynamic_collateral.py         # 크립토 5종 동적 담보 제어(Krestenko et al. 2026) · 5% 버퍼 · 비상감액
 │       ├── collateral_v5.py                     # Fedwire · USYC 면제 · 풀 우선 체결 · SGOV 기준선
 │       ├── carry_p0_2x2.py                      # P0 수정 캐리 레버리지 곡선 & 고정경로 2×2 분해
 │       ├── carry_robustness_and_empirical.py    # Fedwire 청산 검정 · 2026 실측 RWA APY · 5종목 강건성
@@ -81,7 +98,8 @@ finda-perp-collateral/
 ├── notebooks/
 │   ├── 01_collateral_and_ledger_overview.ipynb          # 15종 통합 원장 · 이자 원천 · 버퍼 · OES 재현
 │   ├── 02_10m_capacity_and_theory_switching.ipynb       # $10M 비용 · 1차 개선 · 이론 기반 기준 · 최종 최신화
-│   └── 03_team_strategy_sandbox.ipynb                   # 팀원용 차익거래 시그널 교체 및 자동 검증 샌드박스
+│   ├── 03_team_strategy_sandbox.ipynb                   # 팀원용 차익거래 시그널 교체 및 자동 검증 샌드박스
+│   └── 04_crypto_dynamic_collateral_krestenko.ipynb     # 크립토 5종 동적 담보 제어 · 5% 버퍼 · 비상감액 재현
 ├── data/
 │   ├── manifests/               # 원자료 SHA-256 해시 및 Binance 커버리지 감사 manifest (Git 추적)
 │   └── raw/                     # 로컬 원자료 캐시 (.gitignore 제외)
@@ -94,6 +112,7 @@ finda-perp-collateral/
     ├── test_carry_sim.py
     ├── test_collateral_and_calendar.py
     ├── test_common_capital.py
+    ├── test_crypto_dynamic_collateral.py
     ├── test_equity_carry.py
     └── test_evaluation_and_crowding.py
 ```
@@ -112,7 +131,10 @@ pip install -e ".[dev]"
 # 1. 단위 테스트 (원장 불변조건 · Fedwire 달력 · 격리마진 공식 · 캐리 시뮬레이터 · 평가 지표)
 pytest -v
 
-# 주문 시점의 공통 자본, 고정 2% 버퍼
+# 크립토 5종 동적 담보 제어 (2024-04~2026-10 본표본 · 2021-04~2024-03 사전 설계/스트레스 · 5% 버퍼)
+python -m finda_perp.experiments.crypto_dynamic_collateral
+
+# 주문 시점의 공통 자본, 고정 2% 버퍼 (2026년 15종 주식+크립토)
 python -m finda_perp.experiments.common_capital_carry
 python -m finda_perp.experiments.common_capital_buffer_audit
 python -m finda_perp.experiments.common_capital_execution_audit
