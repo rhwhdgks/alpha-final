@@ -244,10 +244,11 @@ def _load_funding_events_for_clock(
     funding_px: pd.Series,
     expected_rates: pd.Series,
     raw_dir: Path = Path(__file__).resolve().parents[3] / "data" / "raw" / "crypto_arb",
+    *, events: pd.DataFrame | None = None,
 ) -> pd.Series:
     """Load exact Binance millisecond funding timestamps into per-bar `(offset_ms, rate, price)` event lists."""
     fpath = raw_dir / f"{sym}_funding_raw.csv"
-    raw = pd.read_csv(fpath)
+    raw = pd.read_csv(fpath) if events is None else events.copy()
     raw["bt"] = pd.to_datetime(raw["bar_time"], utc=True)
     raw = raw.loc[raw["bt"].between(clock[0], clock[-1])].sort_values("bt").copy()
     # One settlement per funded hour in these five panels. The event path replaces
@@ -283,9 +284,14 @@ def _he_daily_signal(rho: pd.Series, threshold: float) -> pd.DataFrame:
     })
 
 
-def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END) -> dict:
+def prepare_crypto_context(
+    start: pd.Timestamp = START, end: pd.Timestamp = END, *,
+    histories: dict[str, pd.DataFrame] | None = None,
+    raw_events: dict[str, pd.DataFrame] | None = None,
+) -> dict:
     """Build 5-coin hourly panels, Fedwire horizons, Krestenko schedules and three signals."""
-    histories = load_asset_panels()
+    if histories is None:
+        histories = load_asset_panels()
     clock = pd.date_range(start, end, freq="h", name="time")
     spot_fee, perp_fee = FEE_TIERS["low"]
     wire_s = pd.Series(build_fedwire_hourly_mask(pd.Series(clock)), index=clock)
@@ -400,7 +406,10 @@ def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END)
         if funding_px.loc[has_f].isna().any():
             raise ValueError(f"[{sym}] Residual NaN in funding settlement price on funded bars")
         fund_cash = (funding_px.loc[has_f] * w.loc[has_f, "fr"]).reindex(clock, fill_value=0.0)
-        funding_events_map[sym] = _load_funding_events_for_clock(sym, clock, funding_px, w.loc[has_f, "fr"])
+        event_args = {} if raw_events is None else {"events": raw_events[sym]}
+        funding_events_map[sym] = _load_funding_events_for_clock(
+            sym, clock, funding_px, w.loc[has_f, "fr"], **event_args
+        )
 
         # Strictly causal 7-day rolling annualized funding vs H.15 16:15 ET published DTB3 (discount-basis proxy)
         # Zero-crossing sign rule (zero free thresholds): enter when 7d excess funding > 0, exit when <= 0.

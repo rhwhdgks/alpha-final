@@ -1,6 +1,22 @@
 # 크립토 현선물 캐리에서 거래비용과 청산 위험을 줄이는 방법
 
-## 연구 브랜치 · BTC의 다음 펀딩률 예측
+## 연구 브랜치 · 펀딩과 베이시스를 함께 예측한 24시간 순캐리
+
+**본표본에서 새 신호의 연복리는 3.81%로 국채토큰 단순 보유 3.99%에 못 미쳤다.** 본표본 6건 모두 2024년에 진입했고, 2025년부터 2026년 11월까지 신규 진입이 없었다. 본표본 무이자 주문을 고정해 계산한 추가 순이자 중 납입 증거금의 몫은 0.7%였다. [첫 실행 전 고정한 검증 기준](https://github.com/rhwhdgks/alpha-final/blob/5e58f5e5ef84e18f24571bd5fb8aa4a421dd59ff/docs/verification_audit_log.md#15-2026-12-12-연구-브랜치의-24시간-순캐리-실험-설계)을 통과하지 못해 기존 OU를 유지했다. 임계값을 조정하거나 다른 창을 골라 다시 평가하지 않았다.
+
+| 구간 | 국채토큰 단순 보유 | OU + 장외담보 | 새 신호 + 장외담보 | 새 신호 진입 수 | 보유기간 중앙값 |
+|---|---:|---:|---:|---:|---:|
+| 본표본 2024.04~2026.10 연복리 | 3.99% | 3.63% | 3.81% | 6회 | 19일 |
+| 위기장 2021.04~2024.03 연복리 | 2.61% | 6.63% | 4.34% | 21회 | 17일 |
+| 2026.11 한 달 누적 | 0.315% | 0.124% | 0.280% | 0회 | 해당 없음 |
+
+**펀딩은 정산 때마다 받고 내며, 진입·유지는 하루 한 번 판단한다.** 다음 24시간의 펀딩 현금과 현선물 가격 차이 축소분을 예측해 포기 이자를 뺀다. 이 값이 추정 왕복비용을 넘으면 진입한다. 보유 중이면 지금과 다음 날의 종료비용이 같다고 보고 예상 손익이 0 이하일 때 종료한다. 위험 한도와 비상감액은 시간별로 적용한다. 이 규칙은 진입할 때 하루 안에 왕복비용을 회수할 것을 요구한다. 여러 날에 걸쳐 비용을 회수할 기회는 놓칠 수 있다.
+
+[실험의 계산식·보유기간·예측 오차·담보 이자 분해](docs/executive_summary.md#net-carry) · [신호 코드](src/finda_perp/strategies/net_carry.py) · [원장 비교](src/finda_perp/experiments/crypto_net_carry.py) · [검증 테스트](tests/test_net_carry.py)
+
+기존 로컬 입력을 준비한 뒤 `python -m finda_perp.experiments.crypto_net_carry`로 재현한다. 첫 실행에서 11월 5종의 공개 [바이낸스 월별 자료](https://github.com/binance/binance-public-data)와 [펀딩 정산 내역](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Get-Funding-Rate-History)을 내려받아 별도 캐시에 저장한다. 출력은 `results/runs/crypto_net_carry/`에 저장한다.
+
+## 선행 실험 · BTC의 다음 펀딩률 예측
 
 [기존 캐리 연구](https://github.com/rhwhdgks/alpha-final/tree/183fb3e4228c68ce2ff7beb4ea0fbab81adc7cf1)와 별도로 바이낸스 BTCUSDT의 다음 정산 펀딩률을 예측했다. 매매·담보 운용은 이 실험에서 재실행하지 않았다. [Inan의 펀딩 예측 연구](https://doi.org/10.1016/j.irfa.2026.105464)에서 공개 초록의 연구 질문을 가져왔다. [Ling·Li의 DAR(1) 식](https://www.math.hkust.edu.hk/~maling/paper/DAR-1.pdf#page=1)을 쓰며 차수·추정창·재추정 주기는 여기서 정했다. 원 논문과 같은 사양인지는 확인하지 않았다.
 

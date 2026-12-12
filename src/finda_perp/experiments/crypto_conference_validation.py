@@ -100,7 +100,7 @@ def load_observed_buidl_hourly(
     return pd.Series(np.expm1(np.log1p(apy_s.clip(lower=0.0)) / HOURS_PER_YEAR), index=clock, dtype=float)
 
 
-def prepare_tiered_krestenko_schedules(ctx: dict) -> dict:
+def prepare_tiered_krestenko_schedules(ctx: dict, *, histories: dict | None = None) -> dict:
     """Recompute Krestenko schedules using per-coin `$2M` marginal tier MMR for 1d, closed_only, and next_rebal_open."""
     clock = ctx["clock"]
     h_fw = ctx["h_fedwire"]
@@ -110,7 +110,8 @@ def prepare_tiered_krestenko_schedules(ctx: dict) -> dict:
 
     from finda_perp.experiments.carry_robustness_and_empirical import load_asset_panels
 
-    histories = load_asset_panels()
+    if histories is None:
+        histories = load_asset_panels()
     lev_sched: dict[str, dict[str, pd.Series]] = {
         "kr_1d": {},
         "kr_fedwire": {},
