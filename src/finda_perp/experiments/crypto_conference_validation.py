@@ -176,20 +176,42 @@ def _build_realistic_panels(
     e_ts: pd.Timestamp,
     fixed_lev_val: float | None = None,
     symbols: list[str] | tuple[str, ...] = SYMBOLS,
+    signal_mode: str = "zero_cross",
+    use_raw_funding_events: bool = False,
 ) -> dict[str, pd.DataFrame]:
+    if signal_mode not in ("zero_cross", "he_daily", "ou_cost_amort"):
+        raise ValueError(f"Unsupported signal_mode: {signal_mode}")
     out = {}
     for sym in symbols:
         p = _attach_impact_cols(ctx["base_panels"][sym].loc[s_ts:e_ts], ctx["bar_stats"][sym])
+        if signal_mode == "he_daily":
+            hs = ctx["he_signals"][sym].loc[s_ts:e_ts]
+            p["enter_raw"] = hs["enter_raw"].astype(bool)
+            p["exit_raw"] = hs["exit_raw"].astype(bool)
+        elif signal_mode == "ou_cost_amort":
+            osig = ctx["ou_signals"][sym].loc[s_ts:e_ts]
+            p["enter_raw"] = osig["enter_raw"].astype(bool)
+            p["exit_raw"] = osig["exit_raw"].astype(bool)
+        else:
+            p["enter_raw"] = p["enter_raw"].astype(bool)
+            p["exit_raw"] = p["exit_raw"].astype(bool)
+        if use_raw_funding_events:
+            p["funding_events"] = ctx["funding_events_map"][sym].loc[s_ts:e_ts]
+
         if lkey == "fixed4":
             p["leverage"] = 4.0
+            p["enter"] = p["enter_raw"]
+            p["exit"] = p["exit_raw"]
         elif lkey == "prior_fixed":
             assert fixed_lev_val is not None
             p["leverage"] = float(fixed_lev_val)
+            p["enter"] = p["enter_raw"]
+            p["exit"] = p["exit_raw"]
         else:
             p["leverage"] = tiered["lev_schedules"][lkey][sym].loc[s_ts:e_ts]
             feas = tiered["feasible_schedules"][lkey][sym].loc[s_ts:e_ts]
-            p["enter"] = p["enter"] & feas
-            p["exit"] = p["exit"] | (~feas)
+            p["enter"] = p["enter_raw"] & feas
+            p["exit"] = p["exit_raw"] | (~feas)
         if use_al:
             tf = TIER_2M_THETA_F[sym]
             al = tiered["alpha_l_map"][sym].loc[s_ts:e_ts]
@@ -197,6 +219,25 @@ def _build_realistic_panels(
             p["alpha_lower"] = np.minimum(al, np.maximum(tf / (1.0 + tf) + 0.01, at - 0.015))
         out[sym] = p
     return out
+
+
+def _assert_raw_signal_identity(
+    pmap: dict[str, pd.DataFrame],
+    ctx: dict,
+    s_ts: pd.Timestamp,
+    e_ts: pd.Timestamp,
+    signal_mode: str = "zero_cross",
+) -> None:
+    """Guarantee zero raw-signal divergence across all compared collateral/control policies."""
+    for sym, p in pmap.items():
+        if signal_mode == "he_daily":
+            ref = ctx["he_signals"][sym].loc[s_ts:e_ts]
+        elif signal_mode == "ou_cost_amort":
+            ref = ctx["ou_signals"][sym].loc[s_ts:e_ts]
+        else:
+            ref = ctx["base_panels"][sym].loc[s_ts:e_ts]
+        if not (p["enter_raw"].equals(ref["enter_raw"]) and p["exit_raw"].equals(ref["exit_raw"])):
+            raise AssertionError(f"Raw signal mismatch detected for {sym} under {signal_mode}")
 
 
 def _summarize_onledger_run(
@@ -214,7 +255,20 @@ def _summarize_onledger_run(
     mdd_onledger = float((bko.nav / bko.nav.cummax() - 1.0).min() * 100.0)
     n_liqs, n_days = _liquidation_episodes(ords)
     n_em = int((ords["kind"] == "emergency_deleverage").sum())
+    exec_mask = ~ords["kind"].isin(["rejected", "liquidation"]) if len(ords) else pd.Series(dtype=bool)
+    n_trades = int(exec_mask.sum()) if len(ords) else 0
+    n_entries = int((ords["kind"] == "enter").sum()) if len(ords) else 0
+    n_exits = int((ords["kind"] == "exit").sum()) if len(ords) else 0
+    if len(ords) and n_trades > 0:
+        eo = ords.loc[exec_mask]
+        px_s = eo["perp_price"].where(eo["perp_price"].notna(), eo["spot_price"]).astype(float)
+        # Annualized one-leg traded notional / initial capital (multiples per year)
+        ann_turnover_x = float((eo["qty"].astype(float).abs() * px_s).sum() / max(nyrs, 1e-9))
+    else:
+        ann_turnover_x = 0.0
+    total_cost_pct = float(bko["fees"].sum() * 100.0)
     act = bko["crypto_short"] > 1e-12
+    active_pct = float(act.mean() * 100.0)
     real_lev = (
         float((bko.loc[act, "crypto_short"] / np.maximum(bko.loc[act, "margin"], 1e-12)).mean())
         if act.any()
@@ -226,6 +280,7 @@ def _summarize_onledger_run(
         "window": window_name,
         "buffer_pct": round(buffer_pct, 1),
         "policy": policy_label,
+        "active_pct": round(active_pct, 1),
         "realized_active_lev": round(real_lev, 2),
         "passive_cagr_pct": round(pass_cagr, 2),
         "usdt_onledger10m_cagr_pct": round(usdt_net, 2) if np.isfinite(usdt_net) else np.nan,
@@ -235,7 +290,12 @@ def _summarize_onledger_run(
         "mdd_onledger10m_pct": round(mdd_onledger, 2),
         "liqs": n_liqs,
         "crash_days": n_days,
+        "n_trades": n_trades,
+        "n_entries": n_entries,
+        "n_exits": n_exits,
         "n_emerg_trades": n_em,
+        "ann_turnover_x": round(ann_turnover_x, 2),
+        "total_cost_pct": round(total_cost_pct, 2),
         "rejections": int(bko["rejections"].sum()),
         "shortfall_hours": int((bko["margin_shortfall"] > 1e-12).sum()),
         "end_underfunded_hours": int((end_uf > 1e-12).sum()),
@@ -340,6 +400,7 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
     # Causal pre-sample realized active leverage under on-ledger $10M + 2026-12-10 tiered MMR
     pre_s, pre_e = START, pd.Timestamp("2024-03-31 23:00Z")
     pm_pre = _build_realistic_panels(ctx, tiered, "kr_fedwire", True, pre_s, pre_e)
+    _assert_raw_signal_identity(pm_pre, ctx, pre_s, pre_e, signal_mode="zero_cross")
     bk_pre, _ = simulate_common_capital(
         pm_pre, set(), token_h.loc[pre_s:pre_e], wire.loc[pre_s:pre_e],
         buffer=0.05, cap=0.25, margin_haircut=0.02, margin_yield_on=True,
@@ -347,6 +408,7 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
         mmr_brackets=BINANCE_MMR_BRACKETS, aum_usd=aum_10m, on_ledger_impact_aum=aum_10m, impact_y=0.7,
         release_collateral_to_token_when_wire_closed=True,
     )
+    np.testing.assert_allclose(bk_pre[ACCT_COLS].sum(axis=1), bk_pre.nav, rtol=0.0, atol=1e-9)
     act_pre = bk_pre["crypto_short"] > 1e-12
     if not act_pre.any():
         raise RuntimeError("Pre-sample active leverage calculation found zero active hours")
@@ -391,6 +453,7 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
             if lkey == "prior_fixed" and w_name.startswith("Stress_PreBUIDL"):
                 continue
             pmap = _build_realistic_panels(ctx, tiered, lkey, use_al, s_ts, e_ts, fixed_lev_val=prior_lev)
+            _assert_raw_signal_identity(pmap, ctx, s_ts, e_ts, signal_mode="zero_cross")
             bk0, _ = simulate_common_capital(
                 pmap, set(), sub_0, sub_w, buffer=0.05, cap=0.25,
                 rebalance_deadband=0.20, emergency_deleverage_on=em_on,
@@ -440,6 +503,7 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
     ov_obs_h = load_observed_buidl_hourly(ov_clock)
     ov_zero_h = no_yield.loc[ov_s:ov_e]
     ov_pmap = _build_realistic_panels(ctx, tiered, "kr_fedwire", True, ov_s, ov_e)
+    _assert_raw_signal_identity(ov_pmap, ctx, ov_s, ov_e, signal_mode="zero_cross")
 
     buidl_rows: list[dict] = []
     for src_name, r_h in [("DTB3_minus_20bp_Proxy", ov_proxy_h), ("Observed_BUIDL_eth_APY", ov_obs_h)]:
@@ -450,6 +514,7 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
             rebalance_deadband=0.20, mmr_brackets=BINANCE_MMR_BRACKETS,
             aum_usd=aum_10m, on_ledger_impact_aum=aum_10m, impact_y=0.7,
         )
+        np.testing.assert_allclose(bk_u[ACCT_COLS].sum(axis=1), bk_u.nav, rtol=0.0, atol=1e-9)
         bk_idle, o_idle = simulate_common_capital(
             ov_pmap, set(), r_h, ov_wire, buffer=0.05, cap=0.25,
             margin_haircut=0.0, margin_yield_on=False, custody_fee_hourly=0.0,
@@ -457,6 +522,7 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
             aum_usd=aum_10m, on_ledger_impact_aum=aum_10m, impact_y=0.7,
             release_collateral_to_token_when_wire_closed=True,
         )
+        np.testing.assert_allclose(bk_idle[ACCT_COLS].sum(axis=1), bk_idle.nav, rtol=0.0, atol=1e-9)
         bk_oes25, o_oes25 = simulate_common_capital(
             ov_pmap, set(), r_h, ov_wire, buffer=0.05, cap=0.25,
             margin_haircut=0.02, margin_yield_on=True, margin_yield_equities=True,
@@ -465,6 +531,7 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
             on_ledger_impact_aum=aum_10m, impact_y=0.7,
             release_collateral_to_token_when_wire_closed=True,
         )
+        np.testing.assert_allclose(bk_oes25[ACCT_COLS].sum(axis=1), bk_oes25.nav, rtol=0.0, atol=1e-9)
         bk_oes0, o_oes0 = simulate_common_capital(
             ov_pmap, set(), r_h, ov_wire, buffer=0.05, cap=0.25,
             margin_haircut=0.02, margin_yield_on=True, margin_yield_equities=True,
@@ -473,6 +540,7 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
             on_ledger_impact_aum=aum_10m, impact_y=0.7,
             release_collateral_to_token_when_wire_closed=True,
         )
+        np.testing.assert_allclose(bk_oes0[ACCT_COLS].sum(axis=1), bk_oes0.nav, rtol=0.0, atol=1e-9)
         r_u = float((bk_u.nav.iloc[-1] - 1.0) * 100.0)
         r_idle = float((bk_idle.nav.iloc[-1] - 1.0) * 100.0)
         r_oes25 = float((bk_oes25.nav.iloc[-1] - 1.0) * 100.0)
@@ -559,6 +627,7 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
             ("Krestenko_Fedwire_NextOpen24h_AlphaL", "kr_fedwire_next_open"),
         ]:
             pmap = _build_realistic_panels(ctx, tiered, lkey, True, s_ts, e_ts)
+            _assert_raw_signal_identity(pmap, ctx, s_ts, e_ts, signal_mode="zero_cross")
             for buf in (0.0, 0.02, 0.05, 0.075, 0.10):
                 bko, ords = simulate_common_capital(
                     pmap, set(), sub_t, sub_w, buffer=buf, cap=0.25,
@@ -568,6 +637,7 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
                     on_ledger_impact_aum=aum_10m, impact_y=0.7,
                     release_collateral_to_token_when_wire_closed=True,
                 )
+                np.testing.assert_allclose(bko[ACCT_COLS].sum(axis=1), bko.nav, rtol=0.0, atol=1e-9)
                 buf_rows.append(
                     _summarize_onledger_run(bko, ords, None, nyrs, pass_cagr, w_name, label, buffer_pct=buf * 100.0)
                 )
@@ -591,12 +661,14 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
             ("Krestenko_Fedwire_NextOpen24h_AlphaL", "kr_fedwire_next_open", True, True),
         ]:
             pmap = _build_realistic_panels(ctx, tiered, lkey, use_al, s_ts, e_ts)
+            _assert_raw_signal_identity(pmap, ctx, s_ts, e_ts, signal_mode="zero_cross")
             bk0, _ = simulate_common_capital(
                 pmap, set(), sub_0, sub_w, buffer=0.05, cap=0.25,
                 rebalance_deadband=0.20, emergency_deleverage_on=em_on,
                 mmr_brackets=BINANCE_MMR_BRACKETS, aum_usd=aum_10m,
                 on_ledger_impact_aum=aum_10m, impact_y=0.7,
             )
+            np.testing.assert_allclose(bk0[ACCT_COLS].sum(axis=1), bk0.nav, rtol=0.0, atol=1e-9)
             bko, ords = simulate_common_capital(
                 pmap, set(), sub_t, sub_w, buffer=0.05, cap=0.25,
                 margin_haircut=0.02, margin_yield_on=True, margin_yield_equities=True,
@@ -606,6 +678,7 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
                 on_ledger_impact_aum=aum_10m, impact_y=0.7,
                 release_collateral_to_token_when_wire_closed=True,
             )
+            np.testing.assert_allclose(bko[ACCT_COLS].sum(axis=1), bko.nav, rtol=0.0, atol=1e-9)
             sub_excl_rows.append(
                 _summarize_onledger_run(bko, ords, bk0, nyrs, pass_cagr, sw_name, label, buffer_pct=5.0)
             )
@@ -631,6 +704,7 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
                 "window": "Main_Excl_2024Nov_DailyReturnExcl",
                 "buffer_pct": 5.0,
                 "policy": label,
+                "active_pct": np.nan,
                 "realized_active_lev": np.nan,
                 "passive_cagr_pct": round(pass_cagr_exnov, 2),
                 "usdt_onledger10m_cagr_pct": np.nan,
@@ -640,7 +714,12 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
                 "mdd_onledger10m_pct": np.nan,
                 "liqs": int(len(liqs_exnov)),
                 "crash_days": int(pd.to_datetime(liqs_exnov["fill_ts"], utc=True).dt.floor("D").nunique()) if len(liqs_exnov) else 0,
+                "n_trades": np.nan,
+                "n_entries": np.nan,
+                "n_exits": np.nan,
                 "n_emerg_trades": np.nan,
+                "ann_turnover_x": np.nan,
+                "total_cost_pct": np.nan,
                 "rejections": np.nan,
                 "shortfall_hours": np.nan,
                 "end_underfunded_hours": np.nan,
@@ -663,6 +742,7 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
             ("Krestenko_Fedwire_AlphaL", "kr_fedwire", True, True),
         ]:
             pmap = _build_realistic_panels(ctx, tiered, lkey, use_al, main_s, main_e, symbols=syms_keep)
+            _assert_raw_signal_identity(pmap, ctx, main_s, main_e, signal_mode="zero_cross")
             bko, ords = simulate_common_capital(
                 pmap, set(), sub_t_m, sub_w_m, buffer=0.05, cap=0.25,
                 margin_haircut=0.02, margin_yield_on=True, margin_yield_equities=True,
@@ -672,6 +752,7 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
                 on_ledger_impact_aum=aum_10m, impact_y=0.7,
                 release_collateral_to_token_when_wire_closed=True,
             )
+            np.testing.assert_allclose(bko[ACCT_COLS].sum(axis=1), bko.nav, rtol=0.0, atol=1e-9)
             sub_excl_rows.append(
                 _summarize_onledger_run(bko, ords, None, nyrs_m, pass_m, ex_name, label, buffer_pct=5.0)
             )
@@ -691,16 +772,139 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
             row = _fixed_order_attribution(bk_u, sub_t, cust_25bp_h, nyrs, w_name, label)
             # 24/7 instant-liquidity USDT control (no Fedwire restriction)
             pmap = _build_realistic_panels(ctx, tiered, lkey, True, s_ts, e_ts)
+            _assert_raw_signal_identity(pmap, ctx, s_ts, e_ts, signal_mode="zero_cross")
             bk_u24, o_u24 = simulate_common_capital(
                 pmap, set(), sub_0, always_wire, buffer=0.05, cap=0.25,
                 rebalance_deadband=0.20, emergency_deleverage_on=True,
                 mmr_brackets=BINANCE_MMR_BRACKETS, aum_usd=aum_10m,
                 on_ledger_impact_aum=aum_10m, impact_y=0.7,
             )
+            np.testing.assert_allclose(bk_u24[ACCT_COLS].sum(axis=1), bk_u24.nav, rtol=0.0, atol=1e-9)
             row["usdt_24_7_nofedwire_cagr_pct"] = round(float((bk_u24.nav.iloc[-1] ** (1.0 / nyrs) - 1.0) * 100.0), 2)
             row["usdt_24_7_nofedwire_liqs"] = _liquidation_episodes(o_u24)[0]
             attr_rows.append(row)
     collateral_attribution_df = pd.DataFrame(attr_rows)
+
+    # 7–8. Run both signal alternatives through the same policies as the Zero baseline.
+    signal_specs = [
+        ("Fixed_4x", "fixed4", False, True),
+        ("Krestenko_Fedwire_NoAlphaL", "kr_fedwire", False, True),
+        ("Krestenko_Fedwire_TopUpOnly", "kr_fedwire", True, False),
+        ("Krestenko_Fedwire_AlphaL", "kr_fedwire", True, True),
+        ("Krestenko_Fedwire_NextOpen24h_AlphaL", "kr_fedwire_next_open", True, True),
+    ]
+    signal_boot_rows: list[dict] = []
+    alternatives = {}
+    for signal in ("he_daily", "ou_cost_amort"):
+        signal_rows: list[dict] = []
+        policy_rows: list[dict] = []
+        for w_name, s_ts, e_ts in windows:
+            sub_t, sub_0, sub_w = token_h.loc[s_ts:e_ts], no_yield.loc[s_ts:e_ts], wire.loc[s_ts:e_ts]
+            nyrs = len(sub_t) / HOURS_PER_YEAR
+            pass_cagr = float(((1.0 + sub_t).prod() ** (1.0 / nyrs) - 1.0) * 100.0)
+            signal_cache: dict[str, tuple[pd.Series, pd.DataFrame]] = {}
+            for label, lkey, use_al, em_on in signal_specs:
+                pmap = _build_realistic_panels(
+                    ctx, tiered, lkey, use_al, s_ts, e_ts, signal_mode=signal
+                )
+                _assert_raw_signal_identity(pmap, ctx, s_ts, e_ts, signal_mode=signal)
+                bk0, _ = simulate_common_capital(
+                    pmap, set(), sub_0, sub_w, buffer=0.05, cap=0.25,
+                    rebalance_deadband=0.20, emergency_deleverage_on=em_on,
+                    mmr_brackets=BINANCE_MMR_BRACKETS, aum_usd=aum_10m,
+                    on_ledger_impact_aum=aum_10m, impact_y=0.7,
+                )
+                np.testing.assert_allclose(bk0[ACCT_COLS].sum(axis=1), bk0.nav, rtol=0.0, atol=1e-9)
+                bko, ords = simulate_common_capital(
+                    pmap, set(), sub_t, sub_w, buffer=0.05, cap=0.25,
+                    margin_haircut=0.02, margin_yield_on=True, margin_yield_equities=True,
+                    custody_fee_hourly=cust_25bp_h, rebalance_deadband=0.20,
+                    emergency_deleverage_on=em_on,
+                    mmr_brackets=BINANCE_MMR_BRACKETS, aum_usd=aum_10m,
+                    on_ledger_impact_aum=aum_10m, impact_y=0.7,
+                    release_collateral_to_token_when_wire_closed=True,
+                )
+                np.testing.assert_allclose(bko[ACCT_COLS].sum(axis=1), bko.nav, rtol=0.0, atol=1e-9)
+                signal_rows.append(_summarize_onledger_run(bko, ords, bk0, nyrs, pass_cagr, w_name, label, buffer_pct=5.0))
+                signal_cache[label] = (bko["nav"], ords)
+            for block_d in (5, 30):
+                for pa, pb in [
+                    ("Krestenko_Fedwire_AlphaL", "Fixed_4x"),
+                    ("Krestenko_Fedwire_AlphaL", "Krestenko_Fedwire_TopUpOnly"),
+                    ("Krestenko_Fedwire_AlphaL", "Krestenko_Fedwire_NoAlphaL"),
+                    ("Krestenko_Fedwire_NextOpen24h_AlphaL", "Fixed_4x"),
+                ]:
+                    na, oa = signal_cache[pa]
+                    nb, ob = signal_cache[pb]
+                    res_b = _paired_block_bootstrap(na, nb, oa, ob, block_days=block_d, n_boot=5000, seed=42)
+                    policy_rows.append({"window": w_name, "block_days": block_d, "policy_a": pa, "policy_b": pb, **res_b})
+                if signal != "ou_cost_amort":
+                    continue
+                # Hold the policy fixed. Retain bounds close to zero at sub-bp precision.
+                policy = "Krestenko_Fedwire_AlphaL"
+                na, oa = signal_cache[policy]
+                nb, ob = run_cache[(w_name, policy)]
+                signal_boot_rows.append({
+                    "window": w_name, "block_days": block_d, "policy": policy,
+                    "signal_a": "ou_cost_amort", "signal_b": "zero_cross",
+                    **_paired_block_bootstrap(
+                        na, nb, oa, ob, block_days=block_d, n_boot=5000, seed=42, cagr_decimals=6
+                    ),
+                })
+        alternatives[signal] = pd.DataFrame(signal_rows), pd.DataFrame(policy_rows)
+    he_robustness_df, he_bootstrap_df = alternatives["he_daily"]
+    ou_robustness_df, ou_bootstrap_df = alternatives["ou_cost_amort"]
+    signal_bootstrap_df = pd.DataFrame(signal_boot_rows)
+
+    # Retain the original no-custody benchmark and show the same custody rate
+    # as OES. Compound the hourly net rate as in the observed BUIDL cross-check.
+    passive_25bp = {
+        name: round(float(np.expm1(np.log1p(token_h.loc[start:end] - cust_25bp_h).mean() * HOURS_PER_YEAR) * 100), 2)
+        for name, start, end in windows
+    }
+    for table in (realistic_df, he_robustness_df, ou_robustness_df):
+        table["passive_25bp_cagr_pct"] = table["window"].map(passive_25bp)
+
+    # 9. P0-2: Exact raw Binance millisecond funding timing sensitivity (pre-open vs post-open for offset_ms > 0)
+    ft_rows: list[dict] = []
+    for sig_mode in ("zero_cross", "he_daily", "ou_cost_amort"):
+        for w_name, s_ts, e_ts in windows:
+            sub_t, sub_w = token_h.loc[s_ts:e_ts], wire.loc[s_ts:e_ts]
+            nyrs = len(sub_t) / HOURS_PER_YEAR
+            pass_cagr = float(((1.0 + sub_t).prod() ** (1.0 / nyrs) - 1.0) * 100.0)
+            for label, lkey, use_al in [
+                ("Fixed_4x", "fixed4", False),
+                ("Krestenko_Fedwire_AlphaL", "kr_fedwire", True),
+                ("Krestenko_Fedwire_NextOpen24h_AlphaL", "kr_fedwire_next_open", True),
+            ]:
+                # The hourly ledger tests solvency at the opening mark. Add an event-price
+                # control at offset zero to isolate the ordering effect from this mark choice.
+                for ordering in ("hour_pre_open", "event_pre_open", "raw_ms_offset"):
+                    pmap = _build_realistic_panels(
+                        ctx, tiered, lkey, use_al, s_ts, e_ts,
+                        signal_mode=sig_mode, use_raw_funding_events=ordering != "hour_pre_open",
+                    )
+                    if ordering == "event_pre_open":
+                        for panel in pmap.values():
+                            panel["funding_events"] = panel["funding_events"].map(
+                                lambda events: tuple((0, rate, px) for _, rate, px in events)
+                            )
+                    _assert_raw_signal_identity(pmap, ctx, s_ts, e_ts, signal_mode=sig_mode)
+                    bko, ords = simulate_common_capital(
+                        pmap, set(), sub_t, sub_w, buffer=0.05, cap=0.25,
+                        margin_haircut=0.02, margin_yield_on=True, margin_yield_equities=True,
+                        custody_fee_hourly=cust_25bp_h, rebalance_deadband=0.20,
+                        mmr_brackets=BINANCE_MMR_BRACKETS, aum_usd=aum_10m,
+                        on_ledger_impact_aum=aum_10m, impact_y=0.7,
+                        release_collateral_to_token_when_wire_closed=True,
+                    )
+                    np.testing.assert_allclose(bko[ACCT_COLS].sum(axis=1), bko.nav, rtol=0.0, atol=1e-9)
+                    row = _summarize_onledger_run(bko, ords, None, nyrs, pass_cagr, w_name, label, buffer_pct=5.0)
+                    row["signal_mode"] = sig_mode
+                    row["funding_order"] = ordering
+                    row["oes_cagr_unrounded_pct"] = float((bko.nav.iloc[-1] ** (1.0 / nyrs) - 1.0) * 100.0)
+                    ft_rows.append(row)
+    funding_timing_df = pd.DataFrame(ft_rows)
 
     if write_outputs:
         directory.mkdir(parents=True, exist_ok=True)
@@ -712,6 +916,12 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
         buffer_grid_df.to_csv(directory / "crypto_onledger_buffer_grid.csv", index=False)
         subperiod_exclusions_df.to_csv(directory / "crypto_onledger_subperiod_and_exclusions.csv", index=False)
         collateral_attribution_df.to_csv(directory / "crypto_onledger_collateral_attribution.csv", index=False)
+        he_robustness_df.to_csv(directory / "crypto_onledger_he_robustness.csv", index=False)
+        he_bootstrap_df.to_csv(directory / "crypto_onledger_he_bootstrap.csv", index=False)
+        ou_robustness_df.to_csv(directory / "crypto_onledger_ou_robustness.csv", index=False)
+        ou_bootstrap_df.to_csv(directory / "crypto_onledger_ou_bootstrap.csv", index=False)
+        signal_bootstrap_df.to_csv(directory / "crypto_onledger_signal_bootstrap.csv", index=False)
+        funding_timing_df.to_csv(directory / "crypto_onledger_funding_timing_sensitivity.csv", index=False)
 
     return {
         "realistic": realistic_df,
@@ -722,12 +932,18 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
         "buffer_grid": buffer_grid_df,
         "subperiod_exclusions": subperiod_exclusions_df,
         "collateral_attribution": collateral_attribution_df,
+        "he_robustness": he_robustness_df,
+        "he_bootstrap": he_bootstrap_df,
+        "ou_robustness": ou_robustness_df,
+        "ou_bootstrap": ou_bootstrap_df,
+        "signal_bootstrap": signal_bootstrap_df,
+        "funding_timing": funding_timing_df,
     }
 
 
 if __name__ == "__main__":
     res = run_conference_validation()
-    print("=== 1. On-Ledger $10M Impact + 2026-12-10 Binance Tiered MMR (Both Fedwire Horizons, 5% Buffer) ===")
+    print("=== 1. On-Ledger $10M Impact + 2026-12-10 Binance Tiered MMR (Zero-Crossing Baseline, 5% Buffer) ===")
     print(res["realistic"].to_string(index=False))
     print("\n=== 2. Observed BUIDL_eth APY Overlap Cross-Check (2026-04-04 ~ 2026-10-31) ===")
     print(res["buidl"].to_string(index=False))
@@ -739,3 +955,15 @@ if __name__ == "__main__":
     print(res["subperiod_exclusions"].to_string(index=False))
     print("\n=== 6. Fixed-Order 2x2 Collateral Attribution & 24/7 No-Fedwire USDT Control ===")
     print(res["collateral_attribution"].to_string(index=False))
+    print("\n=== 7. He et al. (2026)-Based Daily Signal ===")
+    print(res["he_robustness"].to_string(index=False))
+    print("\n=== 7b. He et al. (2026)-Based Daily Signal Paired Block Bootstrap ===")
+    print(res["he_bootstrap"].to_string(index=False))
+    print("\n=== 8. 1st-Order OU Cost-Amortization Band Signal ===")
+    print(res["ou_robustness"].to_string(index=False))
+    print("\n=== 8b. OU Cost-Amortization Paired Block Bootstrap ===")
+    print(res["ou_bootstrap"].to_string(index=False))
+    print("\n=== 8c. OU vs Zero-Crossing under the same AlphaL policy ===")
+    print(res["signal_bootstrap"].to_string(index=False))
+    print("\n=== 9. Raw Binance Millisecond Funding Timing Sensitivity ===")
+    print(res["funding_timing"][["signal_mode", "window", "policy", "funding_order", "oes_onledger10m_cagr_pct", "mdd_onledger10m_pct", "liqs"]].to_string(index=False))

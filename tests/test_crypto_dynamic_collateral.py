@@ -522,3 +522,284 @@ def test_h15_fed_board_friday_holiday_and_no_future_tradable_peeking(tmp_path):
     q_btc_b = ob[(ob["symbol"] == "BTC") & (ob["kind"] == "enter")]["qty"].iloc[0]
     assert q_btc_b == pytest.approx(q_btc_a, rel=1e-12)
     assert len(ob[(ob["symbol"] == "ETH") & (ob["kind"] == "enter")]) == 0
+
+
+def test_zero_crossing_raw_signal_identity_and_he_variant():
+    """Verify Zero-Crossing, He daily, and OU Cost-Amortization raw signals match across all policies and exact He boundary."""
+    from finda_perp.experiments.crypto_conference_validation import (
+        _assert_raw_signal_identity,
+        _build_realistic_panels,
+        prepare_tiered_krestenko_schedules,
+    )
+    from finda_perp.strategies.arb_replication import FEE_TIERS, KAPPA_ANN, compute_rho
+
+    # Exact synthetic He et al. (2026) boundary test: threshold = KAPPA_ANN * 2 * (c_spot + c_perp) = 0.53217
+    sf, pf = FEE_TIERS["low"]
+    he_thresh = KAPPA_ANN * 2.0 * (sf + pf)
+    assert he_thresh == pytest.approx(0.53217, abs=1e-9)
+    r_test = pd.Series([0.04, 0.04, 0.04, 0.04, 0.04])
+    # Target rho values: -1e-4 (exit <=0), +1e-4 (hold >0), 0.53217 - 1e-4 (hold), 0.53217 + 1e-4 (enter), NaN (missing raw S_close)
+    targets = [-1e-4, 1e-4, he_thresh - 1e-4, he_thresh + 1e-4]
+    f_vals = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0])
+    s_vals = pd.Series([100.0 * (1.0 - (t + 0.04 - 0.5475) / KAPPA_ANN) for t in targets] + [np.nan])
+    rho_syn = compute_rho(s_vals, f_vals, r_test)
+    assert rho_syn.iloc[0] == pytest.approx(-1e-4, abs=1e-9) and bool(rho_syn.iloc[0] <= 0.0)
+    assert rho_syn.iloc[1] == pytest.approx(1e-4, abs=1e-9) and not bool(rho_syn.iloc[1] <= 0.0)
+    assert not bool(rho_syn.iloc[2] > he_thresh)
+    assert bool(rho_syn.iloc[3] > he_thresh)
+    assert np.isnan(rho_syn.iloc[4])
+    # Exercise the same strict inequalities used by the actual signal generator.
+    from finda_perp.experiments.crypto_dynamic_collateral import _he_daily_signal
+
+    slots = pd.date_range("2024-01-01 15:00Z", periods=5, freq="D")
+    rho_eq = pd.Series(
+        [0.0, he_thresh, np.nextafter(he_thresh, np.inf), np.nan, 1.0],
+        index=slots[:4].append(slots[4:] + pd.Timedelta(hours=1)),
+    )
+    daily = _he_daily_signal(rho_eq, he_thresh)
+    assert daily.enter_raw.tolist() == [False, False, True, False, False]
+    assert daily.exit_raw.tolist() == [True, False, False, False, False]
+
+    s_ts = pd.Timestamp("2025-11-01 00:00:00+00:00")
+    e_ts = pd.Timestamp("2025-11-20 23:00:00+00:00")
+    ctx = prepare_crypto_context(start=s_ts, end=e_ts)
+    tiered = prepare_tiered_krestenko_schedules(ctx)
+
+    for sym, bp in ctx["base_panels"].items():
+        is_15 = bp.index.hour == 15
+        # Zero-Crossing has ZERO deadzone: at every 15:00 UTC bar, either enter_raw or exit_raw is True (never both, never neither)
+        assert (bp.loc[is_15, "enter_raw"] ^ bp.loc[is_15, "exit_raw"]).all(), f"Deadzone found in {sym}"
+        assert (~bp.loc[~is_15, "enter_raw"]).all() and (~bp.loc[~is_15, "exit_raw"]).all()
+        # He daily variant & OU Cost-Amortization: mutually exclusive, 15:00 UTC only, finite positive OU band
+        for sig_tbl in (ctx["he_signals"][sym], ctx["ou_signals"][sym]):
+            assert not (sig_tbl["enter_raw"] & sig_tbl["exit_raw"]).any()
+            assert (~sig_tbl.loc[~is_15, "enter_raw"]).all() and (~sig_tbl.loc[~is_15, "exit_raw"]).all()
+        assert (ctx["ou_signals"][sym].loc[is_15, "band"] > 0.0).all()
+
+    # Raw signal identity across every compared policy under all three signal modes
+    for sig_mode in ("zero_cross", "he_daily", "ou_cost_amort"):
+        for lkey, use_al in [
+            ("fixed4", False),
+            ("prior_fixed", False),
+            ("kr_fedwire", False),
+            ("kr_fedwire", True),
+            ("kr_fedwire_next_open", True),
+        ]:
+            pmap = _build_realistic_panels(
+                ctx, tiered, lkey, use_al, s_ts, e_ts, fixed_lev_val=2.5, signal_mode=sig_mode
+            )
+            _assert_raw_signal_identity(pmap, ctx, s_ts, e_ts, signal_mode=sig_mode)
+
+
+def test_h15_adhoc_closures_and_same_timestamp_tiebreak(tmp_path):
+    """P0-1: Verify Fed Board ad-hoc H.15 closures (2021-06-18, 2024-12-24, 2025-01-09, 2025-12-24/26) and tie-breaking."""
+    from finda_perp.experiments.crypto_dynamic_collateral import load_strict_causal_dtb3_hourly
+
+    from finda_perp.experiments.crypto_dynamic_collateral import build_fed_board_open_dates
+
+    dates = build_fed_board_open_dates("2020-12-23", "2025-12-29")
+    for day in ("2020-12-24", "2021-06-18", "2024-12-24", "2025-01-09", "2025-12-24", "2025-12-26"):
+        assert pd.Timestamp(day) not in dates
+    assert pd.Timestamp("2020-12-28") in dates
+    csv_h = tmp_path / "dtb3_adhoc.csv"
+    pd.DataFrame(
+        {
+            "date": [
+                "2024-12-20 00:00:00+00:00",  # publishes Mon 2024-12-23 16:15 EST (21:15 UTC)
+                "2024-12-23 00:00:00+00:00",  # 2024-12-24 & 25 closed -> publishes Thu 2024-12-26 16:15 EST (21:15 UTC)
+                "2024-12-24 00:00:00+00:00",  # same postponed pub timestamp 2024-12-26 16:15 EST -> must win tie-break
+                "2025-01-07 00:00:00+00:00",  # publishes Wed 2025-01-08 16:15 EST
+                "2025-01-08 00:00:00+00:00",  # 2025-01-09 Carter mourning closure -> publishes Fri 2025-01-10 16:15 EST
+            ],
+            "dtb3": [0.0420, 0.0425, 0.0428, 0.0430, 0.0435],
+        }
+    ).to_csv(csv_h, index=False)
+    clk = pd.date_range("2024-12-24 20:00Z", "2025-01-11 00:00Z", freq="h")
+    s = load_strict_causal_dtb3_hourly(clk, dtb3_csv=csv_h)
+    # 2024-12-24 22:00Z must NOT yet see 2024-12-23 obs (still 0.0420)
+    assert s.loc[pd.Timestamp("2024-12-24 22:00Z")] == pytest.approx(0.0420)
+    assert s.loc[pd.Timestamp("2024-12-26 21:00Z")] == pytest.approx(0.0420)
+    # After 2024-12-26 21:15 UTC, latest obs_date (2024-12-24 = 0.0428) wins the tie-break
+    assert s.loc[pd.Timestamp("2024-12-26 22:00Z")] == pytest.approx(0.0428)
+    # 2025-01-09 Carter mourning closure delays 2025-01-08 obs until 2025-01-10 21:15 UTC
+    assert s.loc[pd.Timestamp("2025-01-09 22:00Z")] == pytest.approx(0.0430)
+    assert s.loc[pd.Timestamp("2025-01-10 21:00Z")] == pytest.approx(0.0430)
+    assert s.loc[pd.Timestamp("2025-01-10 22:00Z")] == pytest.approx(0.0435)
+
+
+def test_raw_funding_events_post_open_ordering_and_terminal_close_guard():
+    """P0-2 & P1: Positive-ms funding_events book AFTER bar-open fills; invalid terminal raw close raises ValueError."""
+    idx = pd.date_range("2026-06-19 14:00Z", periods=4, freq="h")
+    base = pd.DataFrame(
+        {
+            "spot": 100.0, "perp": 100.0, "mark": 100.0, "mark_open": 100.0, "mark_high": 100.0,
+            "spot_value": 100.0, "perp_value": 100.0, "funding_cash_per_short_unit": 0.0, "dividend_per_unit": 0.0,
+            "enter": [False, True, False, False], "exit": False, "trade": True, "terminal_close_valid": True,
+            "rebalance": True, "leverage": 2.0, "spot_fee": 0.0, "perp_fee": 0.0, "mmr": 0.005, "rf_h": 0.0,
+        },
+        index=idx,
+    )
+    wire = pd.Series(True, index=idx)
+    tok = pd.Series(0.0, index=idx)
+
+    # Funding at idx[1] (the entry open bar): offset=0 books pre-open (short=0 -> funding=0),
+    # offset=+2ms books post-open (short>0 -> receives funding cashflow!).
+    p_pre = base.copy()
+    p_pre["funding_events"] = pd.Series([(), ((0, 0.01, 100.0),), (), ()], index=idx, dtype=object)
+    p_post = base.copy()
+    p_post["funding_events"] = pd.Series([(), ((2, 0.01, 100.0),), (), ()], index=idx, dtype=object)
+    bk_pre, _ = simulate_common_capital({"BTC": p_pre}, set(), tok, wire, buffer=0.0, cap=0.50)
+    bk_post, _ = simulate_common_capital({"BTC": p_post}, set(), tok, wire, buffer=0.0, cap=0.50)
+    assert bk_pre.loc[idx[1], "funding"] == pytest.approx(0.0, abs=1e-12)
+    assert bk_post.loc[idx[1], "funding"] > 0.0
+
+    # Invalid raw close on terminal bar with open crypto inventory must raise ValueError
+    p_bad_term = base.copy()
+    p_bad_term.loc[idx[-1], "terminal_close_valid"] = False
+    with pytest.raises(ValueError, match="terminal close-out"):
+        simulate_common_capital({"BTC": p_bad_term}, set(), tok, wire, buffer=0.0, cap=0.50)
+
+
+def test_raw_funding_requires_complete_matching_hourly_panel(tmp_path):
+    from finda_perp.experiments.crypto_dynamic_collateral import _load_funding_events_for_clock
+
+    clock = pd.date_range("2024-06-01 00:00Z", periods=2, freq="h").as_unit("us")
+    price = pd.Series([100.0, 101.0], index=clock)
+    rates = pd.Series([0.001], index=clock[:1])
+    raw = pd.DataFrame({
+        "bar_time": clock[:1],
+        "fundingTime_ms": [clock[0].value // 10**6 + 47],
+        "fundingRate": [0.001],
+        "funding_mark_price": [np.nan],
+    })
+
+    def load(frame):
+        frame.to_csv(tmp_path / "BTC_funding_raw.csv", index=False)
+        return _load_funding_events_for_clock("BTC", clock, price, rates, tmp_path)
+
+    assert load(raw).tolist() == [((47, 0.001, 100.0),), ()]
+    for invalid in (raw.iloc[:0], pd.concat([raw, raw]), raw.assign(fundingRate=0.002),
+                    raw.assign(funding_mark_price=105.0), raw.assign(fundingTime_ms=clock[1].value // 10**6)):
+        with pytest.raises(ValueError, match="funding|Funding"):
+            load(invalid)
+
+
+def test_future_perturbation_invariance_all_signals(monkeypatch, tmp_path):
+    """Mutating future prices/funding/vol/DTB3 (including t0 intra-bar close/high) leaves signals, schedules, and pre-t0 orders/NAV identical."""
+    import finda_perp.experiments.crypto_conference_validation as ccv
+    import finda_perp.experiments.crypto_dynamic_collateral as cdc
+    from finda_perp.experiments.carry_robustness_and_empirical import load_asset_panels
+
+    s_ts = pd.Timestamp("2024-11-01 00:00:00+00:00")
+    t0 = pd.Timestamp("2024-11-11 15:00:00+00:00")
+    e_ts = pd.Timestamp("2024-11-16 23:00:00+00:00")
+
+    raw_orig = load_asset_panels()
+    orig_dtb3_loader = cdc.load_strict_causal_dtb3_hourly
+    ctx_orig = cdc.prepare_crypto_context(start=s_ts, end=e_ts)
+    tiered_orig = ccv.prepare_tiered_krestenko_schedules(ctx_orig)
+
+    def _perturbed_panels():
+        out = {}
+        for sym, df in raw_orig.items():
+            d = df.copy()
+            # Perturb t0 same-bar future close/high/low/qvol (unknown at t0 open!) AND everything strictly > t0
+            at_t0 = d["time"] == t0
+            d.loc[at_t0, "S_close"] = d.loc[at_t0, "S_close"] * 1.4
+            d.loc[at_t0, "F_close"] = d.loc[at_t0, "F_close"] * 1.4
+            d.loc[at_t0, "M_close"] = d.loc[at_t0, "M_close"] * 1.4
+            d.loc[at_t0, "F_high"] = d.loc[at_t0, "F_high"] * 1.5
+            d.loc[at_t0, "M_high"] = d.loc[at_t0, "M_high"] * 1.5
+            d.loc[at_t0, "F_qvol"] = d.loc[at_t0, "F_qvol"] * 0.2
+            fut = d["time"] > t0
+            d.loc[fut, "fr"] = d.loc[fut, "fr"] + 0.05
+            d.loc[fut, "S_open"] = d.loc[fut, "S_open"] * 1.5
+            d.loc[fut, "S_close"] = d.loc[fut, "S_close"] * 1.5
+            d.loc[fut, "F_open"] = d.loc[fut, "F_open"] * 1.8
+            d.loc[fut, "F_close"] = d.loc[fut, "F_close"] * 1.8
+            d.loc[fut, "M_close"] = d.loc[fut, "M_close"] * 1.8
+            d.loc[fut, "F_qvol"] = d.loc[fut, "F_qvol"] * 0.1
+            out[sym] = d
+        return out
+
+    def _perturbed_dtb3(clock, **kwargs):
+        s = orig_dtb3_loader(clock, **kwargs).copy()
+        s.loc[s.index > t0] = s.loc[s.index > t0] + 0.10
+        return s
+
+    # Perturb the matching raw settlement feed as well, keeping both inputs consistent.
+    load_events = cdc._load_funding_events_for_clock
+    for sym in cdc.SYMBOLS:
+        name = f"{sym}_funding_raw.csv"
+        raw = pd.read_csv(cdc.ROOT / "data" / "raw" / "crypto_arb" / name)
+        raw.loc[pd.to_datetime(raw.bar_time, utc=True) > t0, "fundingRate"] += 0.05
+        raw.to_csv(tmp_path / name, index=False)
+
+    monkeypatch.setattr(cdc, "_load_funding_events_for_clock", lambda *args: load_events(*args, raw_dir=tmp_path))
+    monkeypatch.setattr(cdc, "load_asset_panels", _perturbed_panels)
+    monkeypatch.setattr(cdc, "load_strict_causal_dtb3_hourly", _perturbed_dtb3)
+    ctx_pert = cdc.prepare_crypto_context(start=s_ts, end=e_ts)
+    monkeypatch.setattr(ccv, "load_asset_panels", _perturbed_panels, raising=False)
+    # Prepare tiered schedules with perturbed panels via local import monkeypatch
+    import finda_perp.experiments.carry_robustness_and_empirical as cre
+    monkeypatch.setattr(cre, "load_asset_panels", _perturbed_panels)
+    tiered_pert = ccv.prepare_tiered_krestenko_schedules(ctx_pert)
+
+    for sym in cdc.SYMBOLS:
+        bp0 = ctx_orig["base_panels"][sym].loc[:t0]
+        bp1 = ctx_pert["base_panels"][sym].loc[:t0]
+        assert bp0["enter_raw"].equals(bp1["enter_raw"])
+        assert bp0["exit_raw"].equals(bp1["exit_raw"])
+        assert bp0["leverage"].equals(bp1["leverage"])
+        assert tiered_orig["lev_schedules"]["kr_fedwire"][sym].loc[:t0].equals(
+            tiered_pert["lev_schedules"]["kr_fedwire"][sym].loc[:t0]
+        )
+        for key in ("he_signals", "ou_signals"):
+            assert ctx_orig[key][sym].loc[:t0, "enter_raw"].equals(ctx_pert[key][sym].loc[:t0, "enter_raw"])
+            assert ctx_orig[key][sym].loc[:t0, "exit_raw"].equals(ctx_pert[key][sym].loc[:t0, "exit_raw"])
+        bs0 = ctx_orig["bar_stats"][sym].loc[:t0]
+        bs1 = ctx_pert["bar_stats"][sym].loc[:t0]
+        assert bs0["qvol_prev"].equals(bs1["qvol_prev"])
+        assert bs0["vol_1h_prev"].equals(bs1["vol_1h_prev"])
+
+    # Verify actual simulated orders (<= t0 open) and pre-t0 NAV (< t0) are bit-for-bit identical!
+    for sig_mode in ("zero_cross", "he_daily", "ou_cost_amort"):
+        pm0 = ccv._build_realistic_panels(ctx_orig, tiered_orig, "kr_fedwire", True, s_ts, e_ts, signal_mode=sig_mode)
+        pm1 = ccv._build_realistic_panels(ctx_pert, tiered_pert, "kr_fedwire", True, s_ts, e_ts, signal_mode=sig_mode)
+        bk0, o0 = simulate_common_capital(
+            pm0, set(), ctx_orig["token_h"], ctx_orig["wire"], buffer=0.05, cap=0.25,
+            margin_haircut=0.02, margin_yield_on=True, mmr_brackets=ccv.BINANCE_MMR_BRACKETS,
+            aum_usd=10e6, on_ledger_impact_aum=10e6, impact_y=0.7,
+        )
+        bk1, o1 = simulate_common_capital(
+            pm1, set(), ctx_pert["token_h"], ctx_pert["wire"], buffer=0.05, cap=0.25,
+            margin_haircut=0.02, margin_yield_on=True, mmr_brackets=ccv.BINANCE_MMR_BRACKETS,
+            aum_usd=10e6, on_ledger_impact_aum=10e6, impact_y=0.7,
+        )
+        t_prev = t0 - pd.Timedelta(hours=1)
+        np.testing.assert_allclose(bk0.loc[:t_prev, "nav"], bk1.loc[:t_prev, "nav"], rtol=0.0, atol=1e-12)
+        o0_pre = o0[pd.to_datetime(o0["fill_ts"], utc=True) <= t0].reset_index(drop=True)
+        o1_pre = o1[pd.to_datetime(o1["fill_ts"], utc=True) <= t0].reset_index(drop=True)
+        assert o0_pre["kind"].eq("enter").any(), f"Expected non-empty orders under {sig_mode} before {t0}"
+        for orders in (o0_pre, o1_pre):
+            entries = orders[orders["kind"] == "enter"]
+            assert (entries.decision_ts == entries.fill_ts - pd.Timedelta(milliseconds=1)).all()
+        assert len(o0_pre) == len(o1_pre)
+        assert o0_pre["symbol"].equals(o1_pre["symbol"])
+        assert o0_pre["kind"].equals(o1_pre["kind"])
+        np.testing.assert_allclose(o0_pre["qty"].to_numpy(float), o1_pre["qty"].to_numpy(float), rtol=0.0, atol=1e-12)
+
+
+def test_paired_bootstrap_retains_small_differences_and_counts_utc_days():
+    from finda_perp.experiments.crypto_dynamic_collateral import _paired_block_bootstrap
+
+    days = pd.date_range("2024-04-01", periods=10, freq="D", tz="UTC")
+    a = pd.Series(np.power(1 + 0.000005, np.arange(1, 11) / 365), index=days)
+    b = pd.Series(1.0, index=days)
+    orders = pd.DataFrame({"kind": ["liquidation"] * 2, "fill_ts": [days[0], days[0] + pd.Timedelta(hours=4)]})
+    empty = orders.iloc[:0]
+    result = _paired_block_bootstrap(a, b, orders, empty, n_boot=100, cagr_decimals=6)
+    assert result["obs_liq_days_diff"] == 1
+    assert result["obs_cagr_diff_pp"] == result["cagr_ci_lo_pp"] == result["cagr_ci_hi_pp"] == 0.0005
+    with pytest.raises(ValueError, match="matching"):
+        _paired_block_bootstrap(a, b.drop(days[4]), orders, empty)

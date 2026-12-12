@@ -158,3 +158,20 @@ BUIDL 이더리움 기관 클래스의 전일 APY 187개(5월 17일~11월 19일)
   - **P0 4건 수정**: (1) `fedwire_horizon_hours(..., mode="next_rebal_open")` 추가($\tau_t = \min\{u \ge 24 : \text{FedwireOpen}(t+u)=1\}$, 금요일 15:00 UTC → 58h, 월요일 공휴일 → 82h, DST 반영) 및 기존 `closed_only`와 병행 비교(`Fedwire_AlphaL 4.12% · 0건` vs `NextOpen24h_AlphaL 3.41% · 1건`); (2) `build_fed_board_open_dates` + `load_strict_causal_dtb3_hourly`로 Fedwire 달력과 분리된 연준 이사회(K.8) 공식 휴무일(`2026-07-03` 등 토요일 공휴일의 금요일 대체휴무 포함) 기준 다음 영업일 `16:15 America/New_York` 공표시각 반영(`available_at <= decision_ts`, `15:00 UTC` 및 연준 휴무일 룩어헤드 제거); (3) 원시 현물·선물 시가(`S_open`, `F_open`) 결측 봉에서 평가 보완과 분리해 `trade=False`, `t` 봉 마감 주문 계획 시 미래 `tradable[t+1]` 비참조 및 체결 봉 `tradable[t]` 검사 분리 + `missing_price_emerg_deferrals` 집계로 마크가격 체결 차단; (4) `notebooks/04_crypto_dynamic_collateral_krestenko.ipynb` 신규 실행 반환 키(`realistic`, `buidl` 등 8개) 정합성 수정.
   - **P1 핵심 보완**: (1) `release_collateral_to_token_when_wire_closed=True`로 Fedwire 폐장 중 일반 종료 반환 OES 담보의 즉시 현금화 차단; (2) `emergency_taker_fees=(0.0010, 0.0005)` 민감도(`4.12% → 4.09%`, 청산 `0건`) 추가; (3) 최종 온레저 계층 MMR 엔진 `{0, 2, 5, 7.5, 10}%` 버퍼 그리드(`crypto_onledger_buffer_grid.csv`), `PreOES`/`PostOES` 분리 및 `2024-11` 사후 일수익 제외(동일일 패시브 `3.98%`)·`DOGE`·`XRP` 제외(`crypto_onledger_subperiod_and_exclusions.csv`), 완전한 4셀(`USDT`/`대기만`/`증거금만`/`Full OES`) 원금(`margin_accrual_base`) 기준 동일 주문 2×2 담보이자 귀속 + 24/7 무제약 USDT 대조군(`crypto_onledger_collateral_attribution.csv`), 5일+30일 `Paired Block Bootstrap`, `shortfall_hours`·`end_underfunded_hours`·`max_underfunded_pct` 및 경로별 BUIDL 청산 집계 추가; (4) 음수 수탁비 미납 잔여액 `ArithmeticError` 가드 및 독립 시간별 손익 보존식 회귀 테스트 추가; (5) 깨진 앵커 링크 6건(`docs/research_design.md`, `docs/verification_audit_log.md`) 및 문서 오기 교정.
   - **회귀 테스트**: `tests/test_crypto_dynamic_collateral.py` 13개 포함 전체 **105/105 통과**. `results/benchmarks/manifest.json` 미변경.
+
+## 12. 2026-12-12 크립토 5종 신호·정산 순서 재검증
+
+직전 감사의 4.12%·청산 0건은 기존 고정 ±3%p 신호를 사용한 결과다. [현재 결과표](executive_summary.md)는 Zero-Crossing, He 일별 변형, OU 비용 상각을 사용한다. 기존 15종 통합 연구와 전향 검증 명세는 변경하지 않았다.
+
+| 점검 항목 | 확인한 범위 |
+|---|---|
+| 결정 시각 | 직전 봉 마감과 OU 완료 블록의 이용 가능 시각을 다음 정각 − 1ms로 맞췄다. 미래 가격·거래량·펀딩·금리를 바꿔도 세 신호의 실제 진입을 포함한 비교 시점까지의 주문과 직전 NAV가 유지됐다. He 경계의 등호, 결측과 종료 시 원시 종가 부재를 검사했다. 실제 1ms 체결 가능성은 검증 범위 밖이다. |
+| 금리 | [H.15 공표 일정](https://www.federalreserve.gov/releases/h15/)을 적용했다. 2020-12-24, 2021-06-18, 2024-12-24, 2025-01-09, 2025-12-24·26 휴무와 동일 공표시각의 관측일 우선순위를 회귀 테스트에 포함했다. |
+| 원시 펀딩 | 30,675건의 시각·금리 대조에서 중복과 불일치 0건, 양수 시차 14,268건(1~47ms)이었다. 시각·금리·가격 불일치 시 중단한다. 이벤트 가격으로 모두 정각에 정산하는 대조군을 추가했다. 요약 지표는 시간봉 선정산과 18쌍 모두 일치했다. |
+| 민감도 | 본표본 9쌍과 위기장 동적 정책 6쌍의 청산 건수·소수 둘째 자리 표시 연복리가 유지됐다. 반올림 전 연복리, 낙폭, 체결 수와 증거금 미달 시간에는 차이가 있다. 위기장 고정 4배의 원시 시각 정산은 Zero 30건·28일, OU 27건·25일, He 21건·21일이다. |
+| 검정 | 같은 정책에서 OU − Zero를 따로 검정했다. 위기장 연복리 +3.36%p, 청산일 −1일과 OU를 고정한 동적 제어 − 고정 4배의 +3.12%p, −24일을 구분한다. 본표본 OU − Zero 5일 구간 하한은 +0.00054%p여서 신호 비교 CSV는 소수 여섯 자리까지 보존한다. 30일 구간은 0을 포함한다. |
+| 비용 | 주 비교는 연 20bp 비용 가정을 반영한 국채토큰 단순 보유다. 장외담보 운용에 가정한 연 수탁비 25bp는 단순 보유에서 차감하지 않았다. 별도 비용 민감도만 동일 요율을 적용한다. |
+
+**재현 기록**
+
+Python 3.12, pandas 2.3.3, NumPy 2.5.5에서 전체 111개 테스트가 통과했다. NumPy 시간 단위 관련 사용 중단 경고가 남아 있다. [노트북 04](../notebooks/04_crypto_dynamic_collateral_krestenko.ipynb)의 코드 셀을 새 계산과 CSV 읽기 두 경로로 실행했다. 원장 계산은 모의실험 입력별로 병렬 실행한 뒤 같은 입력의 결과를 재사용했다. 주요 결과 14개 표(349행), 부록 4개 표(108행)가 일치했다. 기존 17개 CSV의 기존 열과 행을 대조하고, 일별 NAV와 청산일에서 독립 계산한 짝비교 80행을 확인했다. 부록의 고정 유지증거금·사후 시장충격과 본문의 계층 유지증거금·원장 내 시장충격은 구분한다.

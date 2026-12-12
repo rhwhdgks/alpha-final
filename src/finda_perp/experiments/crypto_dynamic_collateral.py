@@ -1,4 +1,4 @@
-"""Zero-tuning Krestenko et al. (2026) dynamic collateral control on 5.6-year crypto carry.
+"""Krestenko et al. (2026) dynamic collateral control adapted to 5.6-year crypto carry.
 
 Applies Krestenko, Butov, Berezovskiy & Bolotin (2026, arXiv:2605.05089) exact published
 parameters (180-day causal hourly volatility, 1.5x volatility stress, Variant 2 liquidation
@@ -24,8 +24,9 @@ from scipy.special import erfc
 
 from finda_perp.collateral.calendar import build_fedwire_open_dates
 from finda_perp.experiments.carry_robustness_and_empirical import load_asset_panels
+from finda_perp.experiments.common_capital_theory_switching import fit_pooled_ou_5session
 from finda_perp.experiments.crypto_carry_overlay import SYMBOLS
-from finda_perp.strategies.arb_replication import FEE_TIERS, HOURS_PER_YEAR
+from finda_perp.strategies.arb_replication import FEE_TIERS, HOURS_PER_YEAR, KAPPA_ANN, compute_rho
 from finda_perp.strategies.carry_sim import build_fedwire_hourly_mask, compute_vol_only_leverage_schedule
 from finda_perp.strategies.common_capital import simulate_common_capital
 
@@ -146,6 +147,22 @@ def build_fed_board_open_dates(start_date: str, end_date: str) -> pd.DatetimeInd
         holidays.add(nth_weekday(yr, 10, 0, 2))   # Columbus Day
         holidays.add(nth_weekday(yr, 11, 3, 4))   # Thanksgiving Day
 
+    # Official Federal Reserve Board ad-hoc H.15 publication closures (verified against federalreserve.gov):
+    # 2020-12-24: Executive Order federal closure (H.15 delayed to 2020-12-28)
+    # 2021-06-18: first federal observance of Juneteenth (H.15 delayed to 2021-06-21)
+    # 2024-12-24: Executive Order federal closure (H.15 delayed to 2024-12-26)
+    # 2025-01-09: National Day of Mourning for President Jimmy Carter (H.15 delayed to 2025-01-10)
+    # 2025-12-24, 2025-12-26: Executive Order federal closures (H.15 delayed to 2025-12-29)
+    for adhoc in (
+        dt.date(2020, 12, 24),
+        dt.date(2021, 6, 18),
+        dt.date(2024, 12, 24),
+        dt.date(2025, 1, 9),
+        dt.date(2025, 12, 24),
+        dt.date(2025, 12, 26),
+    ):
+        holidays.add(adhoc)
+
     all_bd = pd.bdate_range(start=start_date, end=end_date, freq="B")
     return all_bd[~all_bd.isin(pd.DatetimeIndex(sorted(holidays)))]
 
@@ -179,10 +196,17 @@ def load_strict_causal_dtb3_hourly(
         et_ts = pd.Timestamp(pub_d.year, pub_d.month, pub_d.day, 16, 15, tz="America/New_York")
         pub_ts.append(et_ts.tz_convert("UTC"))
     tb["available_at"] = pd.DatetimeIndex(pub_ts)
-    dec_df = pd.DataFrame({"decision_ts": clock - pd.Timedelta(milliseconds=1)})
+    # When multiple observation dates share a postponed publication timestamp, explicitly retain the latest obs_date.
+    tb_pub = (
+        tb[["obs_date", "available_at", "dtb3"]]
+        .sort_values(["available_at", "obs_date"])
+        .drop_duplicates("available_at", keep="last")
+    )
+    dec_df = pd.DataFrame({"decision_ts": clock.as_unit("ns") - pd.Timedelta(milliseconds=1)})
+    tb_pub["available_at"] = tb_pub["available_at"].astype("datetime64[ns, UTC]")
     aligned = pd.merge_asof(
         dec_df,
-        tb[["available_at", "dtb3"]].sort_values("available_at"),
+        tb_pub[["available_at", "dtb3"]],
         left_on="decision_ts",
         right_on="available_at",
         direction="backward",
@@ -214,8 +238,53 @@ def _solve_alpha_grid(sig_series: pd.Series, h_series: pd.Series, eps: float, st
     return pd.Series(out, index=sig_series.index, dtype=float)
 
 
+def _load_funding_events_for_clock(
+    sym: str,
+    clock: pd.DatetimeIndex,
+    funding_px: pd.Series,
+    expected_rates: pd.Series,
+    raw_dir: Path = Path(__file__).resolve().parents[3] / "data" / "raw" / "crypto_arb",
+) -> pd.Series:
+    """Load exact Binance millisecond funding timestamps into per-bar `(offset_ms, rate, price)` event lists."""
+    fpath = raw_dir / f"{sym}_funding_raw.csv"
+    raw = pd.read_csv(fpath)
+    raw["bt"] = pd.to_datetime(raw["bar_time"], utc=True)
+    raw = raw.loc[raw["bt"].between(clock[0], clock[-1])].sort_values("bt").copy()
+    # One settlement per funded hour in these five panels. The event path replaces
+    # hourly funding entirely, so an incomplete feed must never silently zero it.
+    if not pd.DatetimeIndex(raw["bt"]).as_unit("ns").equals(expected_rates.index.as_unit("ns")):
+        raise ValueError(f"[{sym}] Raw funding hours differ from hourly panel")
+    if not np.isfinite(raw["fundingRate"]).all() or not np.allclose(
+        raw["fundingRate"], expected_rates, rtol=0.0, atol=1e-14
+    ):
+        raise ValueError(f"[{sym}] Raw funding rates differ from hourly panel")
+    bt_ms = raw["bt"].astype("datetime64[ns, UTC]").astype("int64") // 10**6
+    raw["offset_ms"] = (raw["fundingTime_ms"].astype("int64") - bt_ms).astype(int)
+    if not raw["offset_ms"].between(0, 3_599_999).all():
+        raise ValueError(f"[{sym}] Funding timestamp outside its recorded hour")
+    grouped: dict[pd.Timestamp, list[tuple[int, float, float]]] = {}
+    for r in raw.itertuples(index=False):
+        bt = pd.Timestamp(r.bt)
+        panel_px = float(funding_px.loc[bt])
+        px = float(r.funding_mark_price) if pd.notna(r.funding_mark_price) else panel_px
+        if not np.isfinite(px) or px <= 0.0 or not np.isclose(px, panel_px, rtol=1e-12, atol=0):
+            raise ValueError(f"[{sym}] Invalid funding settlement price at {bt}")
+        grouped.setdefault(bt, []).append((int(r.offset_ms), float(r.fundingRate), px))
+    return pd.Series([tuple(grouped.get(ts, ())) for ts in clock], index=clock, dtype=object)
+
+
+def _he_daily_signal(rho: pd.Series, threshold: float) -> pd.DataFrame:
+    """Use only the daily decision slot. Missing raw prices imply no signal."""
+    daily = rho.index.hour == 15
+    return pd.DataFrame({
+        "rho": rho,
+        "enter_raw": daily & rho.gt(threshold).fillna(False),
+        "exit_raw": daily & rho.le(0.0).fillna(False),
+    })
+
+
 def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END) -> dict:
-    """Build strictly causal 5-coin hourly panels, Fedwire horizons, and Krestenko schedules."""
+    """Build 5-coin hourly panels, Fedwire horizons, Krestenko schedules and three signals."""
     histories = load_asset_panels()
     clock = pd.date_range(start, end, freq="h", name="time")
     spot_fee, perp_fee = FEE_TIERS["low"]
@@ -225,6 +294,11 @@ def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END)
     h_const_24 = pd.Series(24.0, index=clock, dtype=float)
     h_const_3 = pd.Series(3.0, index=clock, dtype=float)
     dtb3_strict = load_strict_causal_dtb3_hourly(clock)
+
+    # Full-history strictly causal H.15 DTB3 for non-overlapping 7-day OU Cost-Amortization blocks
+    min_hist_ts = min(pd.DatetimeIndex(histories[s]["time"]).min() for s in SYMBOLS)
+    full_clock = pd.date_range(min_hist_ts, end, freq="h", name="time")
+    dtb3_full = load_strict_causal_dtb3_hourly(full_clock)
 
     base_panels: dict[str, pd.DataFrame] = {}
     lev_schedules: dict[str, dict[str, pd.Series]] = {
@@ -237,9 +311,28 @@ def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END)
     bar_stats: dict[str, pd.DataFrame] = {}
     mark_missing_map: dict[str, pd.Series] = {}
     raw_tradable_map: dict[str, pd.Series] = {}
+    he_signals: dict[str, pd.DataFrame] = {}
+    ou_signals: dict[str, pd.DataFrame] = {}
+    funding_events_map: dict[str, pd.Series] = {}
+    ex_fr_map: dict[str, pd.Series] = {}
+    ou_pairs: list[dict] = []
 
     for sym in SYMBOLS:
         h = histories[sym].set_index("time").copy()
+        if not h.index.is_unique or not h.index.is_monotonic_increasing:
+            raise ValueError(f"[{sym}] Non-unique or unsorted timestamps in raw history panel")
+        if len(h) > 1 and not (h.index.to_series().diff().iloc[1:] == HOUR).all():
+            raise ValueError(f"[{sym}] Non-contiguous hourly grid in raw history panel")
+        raw_has_f = h["has_funding"].fillna(False).astype(bool)
+        if h.loc[raw_has_f, "fr"].isna().any():
+            raise ValueError(f"[{sym}] NaN funding rate on settled funding event bar")
+        # Preserve raw spot/perp closes BEFORE contemporaneous valuation repair (P1: He rho & terminal close validity)
+        s_close_raw = h["S_close"].astype(float).copy()
+        f_close_raw = h["F_close"].astype(float).copy()
+        raw_prev_close_valid = (s_close_raw.shift(1).notna() & f_close_raw.shift(1).notna()).reindex(
+            clock, fill_value=False
+        ).astype(bool)
+        raw_close_valid = (s_close_raw.notna() & f_close_raw.notna()).reindex(clock, fill_value=False).astype(bool)
         mark_missing_map[sym] = (h["M_open"].isna() | h["M_high"].isna() | h["M_close"].isna()).reindex(clock, fill_value=False).astype(bool)
         # P0-3: Separate valuation repair from tradability so missing raw S_open/F_open bars never execute at M_open
         raw_tradable = (h["S_open"].notna() & h["F_open"].notna()).reindex(clock, fill_value=False).astype(bool)
@@ -307,13 +400,53 @@ def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END)
         if funding_px.loc[has_f].isna().any():
             raise ValueError(f"[{sym}] Residual NaN in funding settlement price on funded bars")
         fund_cash = (funding_px.loc[has_f] * w.loc[has_f, "fr"]).reindex(clock, fill_value=0.0)
+        funding_events_map[sym] = _load_funding_events_for_clock(sym, clock, funding_px, w.loc[has_f, "fr"])
 
         # Strictly causal 7-day rolling annualized funding vs H.15 16:15 ET published DTB3 (discount-basis proxy)
-        fr_full = h["fr"].where(h["has_funding"].fillna(False), 0.0).fillna(0.0)
-        ann_fr_7d = (fr_full.rolling(168, min_periods=168).sum() * (HOURS_PER_YEAR / 168.0)).shift(1).loc[clock]
+        # Zero-crossing sign rule (zero free thresholds): enter when 7d excess funding > 0, exit when <= 0.
+        fr_full = h["fr"].where(raw_has_f, 0.0)
+        if fr_full.isna().any():
+            raise ValueError(f"[{sym}] Residual NaN in hourly funding series before 168h warmup")
+        ann_fr_7d_full = (fr_full.rolling(168, min_periods=168).sum() * (HOURS_PER_YEAR / 168.0)).shift(1)
+        ann_fr_7d = ann_fr_7d_full.loc[clock]
+        if ann_fr_7d.isna().any():
+            raise ValueError(f"[{sym}] Incomplete 168h continuous funding warmup inside evaluation window")
         rf_7d = dtb3_strict
         ex_fr = ann_fr_7d - rf_7d
-        is_15 = pd.Series(clock.hour == 15, index=clock)
+        if ex_fr.isna().any():
+            raise ValueError(f"[{sym}] NaN in excess funding signal")
+        ex_fr_map[sym] = ex_fr
+        is_15 = pd.Series(clock.hour == 15, index=clock, dtype=bool)
+        enter_raw = (is_15 & ex_fr.gt(0.0)).astype(bool)
+        exit_raw = (is_15 & ex_fr.le(0.0)).astype(bool)
+
+        # Collect strictly non-overlapping 7-day (168h) completed funding blocks at weekly 15:00 UTC for OU MLE
+        daily_15_full = h.index[(h.index.hour == 15) & (h.index <= end)]
+        weekly_15 = daily_15_full[::7]
+        prev_wk_x: float | None = None
+        prev_wk_ts: pd.Timestamp | None = None
+        for ts_wk in weekly_15:
+            val_7d = float(ann_fr_7d_full.loc[ts_wk]) if ts_wk in ann_fr_7d_full.index else float("nan")
+            if not np.isfinite(val_7d) or ts_wk not in dtb3_full.index:
+                prev_wk_x = None
+                prev_wk_ts = None
+                continue
+            x_wk = val_7d - float(dtb3_full.loc[ts_wk])
+            if prev_wk_x is not None and prev_wk_ts is not None and (ts_wk - prev_wk_ts) == pd.Timedelta(days=7):
+                ou_pairs.append({
+                    "sym": sym, "avail_ts": ts_wk - pd.Timedelta(milliseconds=1),
+                    "x0": prev_wk_x, "x1": x_wk, "dt": 7.0 / 365.0,
+                })
+            prev_wk_x = x_wk
+            prev_wk_ts = ts_wk
+
+        # Literature-grounded robustness signal: He et al. (2026) daily 15:00 UTC long-spot/short-perp variant
+        # Strictly causal: prior-bar RAW S_close/F_close (NaN if missing) + H.15 16:15 ET DTB3; c_rt = 2*(spot_fee + perp_fee).
+        s_prev_raw = s_close_raw.shift(1).reindex(clock)
+        f_prev_raw = f_close_raw.shift(1).reindex(clock)
+        rho_causal = compute_rho(s_prev_raw, f_prev_raw, dtb3_strict).where(raw_prev_close_valid, np.nan)
+        he_thresh = KAPPA_ANN * 2.0 * (spot_fee + perp_fee)
+        he_signals[sym] = _he_daily_signal(rho_causal, he_thresh)
 
         hi, lo = h.F_high.astype(float), h.F_low.astype(float)
         v1h_full = pd.Series(0.005, index=h.index, dtype=float)
@@ -346,9 +479,12 @@ def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END)
                 "perp_value": w.F_close,
                 "funding_cash_per_short_unit": fund_cash,
                 "dividend_per_unit": 0.0,
-                "enter": (is_15 & ex_fr.gt(0.03)).fillna(False),
-                "exit": (is_15 & ex_fr.le(-0.03)).fillna(False),
+                "enter_raw": enter_raw,
+                "exit_raw": exit_raw,
+                "enter": enter_raw,
+                "exit": exit_raw,
                 "trade": raw_tradable,
+                "terminal_close_valid": raw_close_valid,
                 "rebalance": True,
                 "fill_at_close": False,
                 "leverage": lev_fw,
@@ -356,6 +492,52 @@ def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END)
                 "perp_fee": perp_fee,
                 "mmr": 0.005,
                 "rf_h": dtb3_strict / HOURS_PER_YEAR,
+            },
+            index=clock,
+        )
+
+    # Strictly causal expanding-window pooled 7-day OU Cost-Amortization Band (zero free thresholds):
+    # Q_ref = $10M / 5 = $2M common across all policies; c_oneway = 2.43bp + 1bp + 1.05 * vol_1h_prev * sqrt($2M / qvol_prev).
+    pairs_df = pd.DataFrame(ou_pairs)
+    if pairs_df.empty:
+        raise RuntimeError("No completed non-overlapping 7-day funding blocks available for OU MLE")
+    is_15_clk = clock.hour == 15
+    decision_15 = clock[is_15_clk]
+    # Evaluate strictly causally at clock[0] and every 15:00 UTC bar (zero .bfill() anywhere)
+    eval_ts = pd.DatetimeIndex([clock[0]]).union(decision_15)
+    ou_cache: dict[int, float] = {}
+    kappa_eval_vals = np.full(len(eval_ts), np.nan, dtype=float)
+    for idx_d, dt_ts in enumerate(eval_ts):
+        decision_ts = dt_ts - pd.Timedelta(milliseconds=1)
+        sub_p = pairs_df.loc[pairs_df["avail_ts"] <= decision_ts]
+        n_p = len(sub_p)
+        if n_p < 30:
+            raise RuntimeError(f"Insufficient pre-sample non-overlapping 7d OU pairs ({n_p} < 30) at {dt_ts}")
+        if n_p not in ou_cache:
+            k_hat, _, _ = fit_pooled_ou_5session(sub_p, zero_mean=False)
+            ou_cache[n_p] = float(k_hat)
+        kappa_eval_vals[idx_d] = ou_cache[n_p]
+    kappa_hourly = pd.Series(kappa_eval_vals, index=eval_ts, dtype=float).reindex(clock).ffill()
+    q_ref_usd = 10e6 / float(len(SYMBOLS))
+    is_15_s = pd.Series(is_15_clk, index=clock, dtype=bool)
+    for sym in SYMBOLS:
+        bs_s = bar_stats[sym]
+        c_oneway = (
+            float(spot_fee + perp_fee)
+            + 0.0001
+            + 1.5 * 0.7 * bs_s["vol_1h_prev"] * np.sqrt(q_ref_usd / np.maximum(bs_s["qvol_prev"], 1.0))
+        )
+        band = kappa_hourly * c_oneway
+        if band.loc[is_15_clk].isna().any() or (band.loc[is_15_clk] <= 0.0).any():
+            raise ValueError(f"[{sym}] Non-positive or NaN OU Cost-Amortization band")
+        ex_s = ex_fr_map[sym]
+        ou_signals[sym] = pd.DataFrame(
+            {
+                "kappa": kappa_hourly,
+                "c_oneway": c_oneway,
+                "band": band,
+                "enter_raw": (is_15_s & ex_s.gt(band)).astype(bool),
+                "exit_raw": (is_15_s & ex_s.le(-band)).astype(bool),
             },
             index=clock,
         )
@@ -376,6 +558,9 @@ def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END)
         "bar_stats": bar_stats,
         "mark_missing_map": mark_missing_map,
         "raw_tradable_map": raw_tradable_map,
+        "he_signals": he_signals,
+        "ou_signals": ou_signals,
+        "funding_events_map": funding_events_map,
     }
 
 
@@ -480,11 +665,14 @@ def _paired_block_bootstrap(
     block_days: int = 5,
     n_boot: int = 5000,
     seed: int = 42,
+    cagr_decimals: int = 2,
 ) -> dict[str, float]:
-    """5-day paired calendar-block bootstrap on post-$10M-impact daily log returns and liquidation days."""
+    """Paired calendar blocks of post-impact daily log returns and UTC liquidation days."""
     d_a = nav_a.resample("1D").last().dropna()
     d_b = nav_b.resample("1D").last().dropna()
-    idx = d_a.index.intersection(d_b.index)
+    if not d_a.index.equals(d_b.index) or d_a.empty or not (d_a.index.to_series().diff().dropna() == pd.Timedelta(days=1)).all():
+        raise ValueError("Paired paths require matching, consecutive daily NAV observations")
+    idx = d_a.index
     lr_a = np.log(d_a.loc[idx] / d_a.loc[idx].shift(1).fillna(1.0)).to_numpy(dtype=float)
     lr_b = np.log(d_b.loc[idx] / d_b.loc[idx].shift(1).fillna(1.0)).to_numpy(dtype=float)
     n_days = len(idx)
@@ -519,9 +707,9 @@ def _paired_block_bootstrap(
         cagr_diffs[b] = c_a - c_b
         liq_diffs[b] = la[sample_idx].sum() - lb[sample_idx].sum()
     return {
-        "obs_cagr_diff_pp": round(obs_cagr_diff, 2),
-        "cagr_ci_lo_pp": round(float(np.percentile(cagr_diffs, 2.5)), 2),
-        "cagr_ci_hi_pp": round(float(np.percentile(cagr_diffs, 97.5)), 2),
+        "obs_cagr_diff_pp": round(obs_cagr_diff, cagr_decimals),
+        "cagr_ci_lo_pp": round(float(np.percentile(cagr_diffs, 2.5)), cagr_decimals),
+        "cagr_ci_hi_pp": round(float(np.percentile(cagr_diffs, 97.5)), cagr_decimals),
         "obs_liq_days_diff": round(obs_liq_diff, 1),
         "liq_days_ci_lo": round(float(np.percentile(liq_diffs, 2.5)), 1),
         "liq_days_ci_hi": round(float(np.percentile(liq_diffs, 97.5)), 1),
@@ -578,10 +766,13 @@ def run_crypto_dynamic_collateral(
                 p["leverage"] = lev_schedules[lev_key][sym].loc[s_ts:e_ts]
             if lev_key in feasible_schedules:
                 feas = feasible_schedules[lev_key][sym].loc[s_ts:e_ts]
-                gated_entries += int((p["enter"] & ~feas).sum())
-                p["enter"] = p["enter"] & feas
+                gated_entries += int((p["enter_raw"] & ~feas).sum())
+                p["enter"] = p["enter_raw"] & feas
                 # Also causally exit existing positions if even 1x unlevered breaches Krestenko eps=0.001
-                p["exit"] = p["exit"] | (~feas)
+                p["exit"] = p["exit_raw"] | (~feas)
+            else:
+                p["enter"] = p["enter_raw"]
+                p["exit"] = p["exit_raw"]
             if use_alpha_l:
                 al = alpha_l_map[sym].loc[s_ts:e_ts]
                 at = 1.0 / (1.0 + p["leverage"])

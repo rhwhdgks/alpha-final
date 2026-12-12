@@ -1002,6 +1002,10 @@ def simulate_common_capital(
         if t == len(index) - 1:
             if np.any(eq & (state.spot > 0) & ~close):
                 raise ValueError("Equity inventory requires a tradable terminal close")
+            if "terminal_close_valid" in panels[symbols[0]]:
+                tcv = np.array([bool(panels[s]["terminal_close_valid"].iloc[t]) for s in symbols], dtype=bool)
+                if np.any(~eq & ((state.spot > 0) | (state.short > 0)) & ~tcv):
+                    raise ValueError("Crypto inventory requires valid raw spot/perp close prices at terminal close-out")
             state.unwind(~eq | close, sv[t], slip, len(index) + 1, end, settle, flow, impact_ctx=impact_ctx)
             terminal = np.where(state.short > 0, 0.0, np.nan)
             state.execute(
