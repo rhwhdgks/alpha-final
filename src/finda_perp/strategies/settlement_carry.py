@@ -83,8 +83,10 @@ def realized_rates(decisions: pd.DataFrame, panel: pd.DataFrame) -> pd.Series:
     return pd.Series([x[0][1] if x else np.nan for x in ticks], index=decisions.index)
 
 
-def holding_plans(rule, panel, token_h, fits):
+def holding_plans(rule, panel, token_h, fits, *, window_end=None):
     """Value alternative exits at decision time; never optimize over realized returns."""
+    if window_end is None:
+        window_end = panel.index[-1]
     p = panel.loc[rule.index]
     coeff = fits.set_index("month").reindex(rule.index, method="ffill")
     if not ((coeff.last_event <= coeff.fit_cutoff) & (coeff.fit_cutoff <= p.decision_ts)
@@ -98,7 +100,7 @@ def holding_plans(rule, panel, token_h, fits):
     cumulative = pd.Series(0., index=p.index)
     values = {}
     for j, k in enumerate(HORIZONS):
-        eligible = (p.index + k * HOUR <= panel.index[-1]) & rule.g.notna()
+        eligible = (p.index + k * HOUR <= window_end) & rule.g.notna()
         opportunity, _ = trade_costs(p, token_h, hours=k)
         # First predictor replaces, rather than adds to, the DAR one-step estimate.
         cumulative += rule.rate * phi.pow(j)
@@ -116,7 +118,7 @@ def holding_plans(rule, panel, token_h, fits):
     best = table.fillna(-np.inf).idxmax(axis=1).where(g.notna())
     # Once even the shortest plan would cross the sample boundary, leave
     # existing holdings to the independent risk controls and terminal close.
-    can_plan = p.index + min(HORIZONS) * HOUR <= panel.index[-1]
+    can_plan = p.index + min(HORIZONS) * HOUR <= window_end
     return out.rename(columns={"opportunity": "one_payment_opportunity",
                                "g": "one_payment_g"}).assign(
         horizon=best, g=g, enter_raw=g.gt(2 * rule.one_way),

@@ -35,3 +35,21 @@
 | **② 테이커 주문흐름** | `GET /fapi/v1/klines` (quote vol, taker-buy quote vol)<br>또는 Vision `futures/um/daily/aggTrades/{SYM}/` | 정규장 완료 봉 합산: $I_i = (2\sum B - \sum V) / \sum V$. 거래량 0일은 `NaN`. |
 | **③ 현선물 차익** | 현물 `GET /api/v3/klines`, 선물 `/fapi/v1/klines`, `/fapi/v1/markPriceKlines`, `/fapi/v1/fundingRate` | `markPriceKlines`의 `high`(숏)·`low`(롱)를 독립 이벤트로 보존. 결측을 체결 종가로 메우지 않음. |
 | **④ 메타 · 호가 · 브래킷** | `/fapi/v1/exchangeInfo`, `/fapi/v1/fundingInfo`, `/fapi/v1/depth`, `/fapi/v1/ticker/bookTicker` | `/fapi/v1/leverageBracket`은 서명(`USER_DATA`) 필요. 공개 `exchangeInfo`에는 전체 구간표가 없으므로 날짜가 찍힌 스냅샷 또는 명시적 구간 가정 사용. |
+
+<a id="intraday-sources"></a>
+
+## 분 단위 탐색과 주문 규모 검증
+
+기존 5종 시간봉·원시 정산·금리 자료를 먼저 준비한다. 패키지를 설치한 환경에서 아래 순서로 실행한다. 기존 경로를 다시 계산해 주문 수량을 복원한다. 입력 캐시는 `data/raw/carry_intraday/`, `data/raw/funding_8h/` 등 기존 원자료 아래에, 결과는 `results/runs/crypto_intraday/`에 저장한다.
+
+```bash
+python -m finda_perp.experiments.crypto_intraday
+python -m finda_perp.experiments.intraday_liquidity
+python -m finda_perp.experiments.intraday_depth
+```
+
+1. [분 단위 입력](../src/finda_perp/experiments/crypto_intraday.py)은 [바이낸스 공개 자료](https://github.com/binance/binance-public-data)에서 2024년 3월~2026년 10월 현물·선물·마크 월별 1분봉 480개와 4월부터의 프리미엄 155개를 체크섬으로 검증한다. 3월은 60분 비용식 준비에만 쓴다. 2025년부터 현물은 μs, 이전 현물과 선물은 ms다. 완성된 봉만 쓰며 프리미엄이 비면 같은 주기의 이후 추정도 보류한다. 분 경계 1초 뒤에 사용할 수 있다고 가정한다. 매매시간표는 해당 UTC 시간 시작 전에 확정한 값으로 둔다. `cycles.csv`는 무신호를 포함하며 `first.csv`의 `observed_*`는 사후 진단용 정산률이다.
+2. [주문 규모 대조](../src/finda_perp/experiments/intraday_liquidity.py)는 [현물](https://developers.binance.com/docs/binance-spot-api-docs/rest-api/market-data-endpoints)과 [선물](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Compressed-Aggregate-Trades-List) 집계 거래에서 매수자가 메이커이면 공격적 매도, 아니면 공격적 매수로 분류한다. 기존 시간봉 판단과 체결은 `legacy_decision_ts`, `legacy_fill_ts`로 남긴다. `probe_ts`는 기존 시가 경계 1초 뒤의 별도 조회 기준이며 신규 신호의 경우 분 단위 판단 시각이다. `depth.csv`의 0ms는 조회 기준 자체의 호가다. 10·100·500ms는 도착 가정이다. `flows.csv`는 100ms 가정에서 집계 거래량을 원래 주문 수량으로 나눈 비율이다.
+3. [가격별 잔량 복원](../src/finda_perp/experiments/intraday_depth.py)은 [Tardis의 매월 1일 공개분](https://docs.tardis.dev/downloadable-csv-files/overview)으로만 수행한다. [가격별 갱신 규격](https://docs.tardis.dev/downloadable-csv-files/data-types)에 따라 초기 스냅숏 이전 행을 무시하고 새 스냅숏이면 재설정한다. 가격별 수량은 대체하고 0이면 제거한다. 같은 수신 시각의 갱신을 모두 반영하고 상위 25단계와 대조한다. `deep_book.csv`에는 공개 자료로 대조 가능한 경우만 남긴다. 잔량과 수신 시차가 이후의 주문 체결을 보증하지 않는다. 자료 제공처가 기록한 수신 시각은 연구자 본인의 실시간 지연 측정값과 다르다.
+
+세 실행의 출처와 SHA-256은 `sources.csv`, `liquidity_sources.csv`, `deep_sources.csv`에서 확인한다. Tardis 해시는 수집본의 로컬 식별자다. 신규 자료의 로컬 압축 캐시는 약 3.6GiB다. 외부 공개 범위가 바뀌거나 체크섬 검증이 실패하면 해당 자료를 임의 가격으로 대체하지 않는다.
