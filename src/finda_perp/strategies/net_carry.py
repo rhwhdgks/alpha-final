@@ -82,19 +82,24 @@ def walk_forward(observations: pd.DataFrame, first: pd.Timestamp) -> pd.DataFram
     return out.loc[first:]
 
 
-def net_rule(day: pd.DataFrame, market: pd.DataFrame, token_h: pd.Series) -> pd.DataFrame:
-    """Screen with common OES economics; the ledger independently prices each fill."""
-    p = market.loc[day.index]
+def trade_costs(p: pd.DataFrame, token_h: pd.Series, hours: int) -> tuple[pd.Series, pd.Series]:
+    """Opportunity cost over the decision interval and one-way execution cost per spot dollar."""
     s, f, m = p.decision_spot, p.decision_perp, p.decision_mark
     # Same unit margin as the common-capital planner, including the locked haircut.
     posted = (m / p.leverage + m - f).clip(lower=0) / 0.98
-    r = token_h.loc[day.index]
-    passive = np.expm1(24 * np.log1p(r))
-    net = np.expm1(24 * np.log1p(r - CUSTODY_H))
+    r = token_h.loc[p.index]
+    passive = np.expm1(hours * np.log1p(r))
+    net = np.expm1(hours * np.log1p(r - CUSTODY_H))
     opportunity = passive + posted / s * (passive - net)
     # 2M is the ex ante reference perp notional. Actual costs depend on filled size.
     impact = 0.7 * p.vol_1h_prev * np.sqrt(2e6 / p.qvol_prev.clip(lower=1))
     one_way = p.spot_fee + 0.00005 + 0.5 * impact + (p.perp_fee + 0.00005 + impact) * f / s
+    return opportunity, one_way
+
+
+def net_rule(day: pd.DataFrame, market: pd.DataFrame, token_h: pd.Series) -> pd.DataFrame:
+    """Screen with common OES economics; the ledger independently prices each fill."""
+    opportunity, one_way = trade_costs(market.loc[day.index], token_h, hours=24)
     valid = day[FEATURES].notna().all(axis=1)
     if not np.isfinite((one_way + opportunity)[valid]).all() or (one_way[valid] <= 0).any():
         raise ValueError("Invalid cost or opportunity rate")
@@ -106,11 +111,15 @@ def net_rule(day: pd.DataFrame, market: pd.DataFrame, token_h: pd.Series) -> pd.
 
 def apply_rule(panel: pd.DataFrame, daily: pd.DataFrame, feasible: pd.Series) -> None:
     """Replace the daily signal only. Risk exits remain hourly."""
-    slots = panel.index[panel.index.hour == 15]
-    if not daily.index.equals(slots):
+    if not daily.index.equals(panel.index[panel.index.hour == 15]):
         raise ValueError("Decision calendar mismatch")
+    apply_signals(panel, daily, feasible)
+
+
+def apply_signals(panel: pd.DataFrame, decisions: pd.DataFrame, feasible: pd.Series) -> None:
+    """Keep the hourly solvency constraint independent of the decision calendar."""
     allowed = feasible.loc[panel.index]
-    panel["enter_raw"] = daily.enter_raw.reindex(panel.index, fill_value=False)
-    panel["exit_raw"] = daily.exit_raw.reindex(panel.index, fill_value=False)
+    panel["enter_raw"] = decisions.enter_raw.reindex(panel.index, fill_value=False)
+    panel["exit_raw"] = decisions.exit_raw.reindex(panel.index, fill_value=False)
     panel["enter"] = panel.enter_raw & allowed
     panel["exit"] = panel.exit_raw | ~allowed

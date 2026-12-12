@@ -84,10 +84,15 @@ def forecast_errors(day, end):
                        rmse_bp=np.sqrt((error**2).mean()))
 
 
-def prepare():
+def prepare_market():
     histories, events, sources = nov.with_november(load_asset_panels())
     ctx = prepare_crypto_context(end=nov.CLOCK[-1], histories=histories, raw_events=events)
     tier = prepare_tiered_krestenko_schedules(ctx, histories=histories)
+    return ctx, tier, histories, events, sources
+
+
+def prepare():
+    ctx, tier, histories, events, sources = prepare_market()
     obs = pd.concat([daily_observations(histories[s], events[s]).assign(symbol=s) for s in SYMBOLS])
     forecasts = walk_forward(obs, START)
     return ctx, tier, forecasts, sources, histories
@@ -141,18 +146,77 @@ def original_holds(common, token, wire, window):
         yield holding_periods(orders).assign(window=window, policy=signal)
 
 
+def compare_window(window, token, wire, histories, net, alternative, primary, control):
+    """Apply identical portfolio, attribution and inference rules at either cadence."""
+    rows, paired, episodes = [], [], []
+    years = len(token) / HOURS_PER_YEAR
+    passive = (1 + token).cumprod()
+    annualize = window != "November"
+    exponent = 1 / years if annualize else 1.0
+    benchmark = (passive.iloc[-1]**exponent - 1) * 100
+    base, _ = replay(net, token, wire, oes=False)
+    attr = _fixed_order_attribution(base, token, CUSTODY_H, years, window, primary)
+    net_income = (base.idle_accrual_base + base.margin_accrual_base) @ (token - CUSTODY_H)
+    fixed = dict(
+        window=window, unit="CAGR" if annualize else "cumulative",
+        passive_pct=benchmark, usdt_pct=(base.nav.iloc[-1]**exponent - 1) * 100,
+        fixed_yield_pct=((base.nav.iloc[-1] + net_income)**exponent - 1) * 100,
+        **{k: attr[k] for k in ("idle_yield_cum_bp", "margin_yield_cum_bp", "margin_share_pct")},
+    )
+    navs = {"passive": passive, "usdt": base.nav}
+    for name, panels, fee in ((primary, net, "low"), (control, alternative, "low"), ("medium", net, "medium")):
+        book, orders = replay(panels, token, wire, fee_tier=fee)
+        navs[name] = book.nav
+        if name == primary and not orders.empty:
+            entries = orders[orders.kind == "enter"]
+            for trade in entries.itertuples():
+                if not panels[trade.symbol].at[trade.fill_ts, "enter"]:
+                    raise AssertionError("Entry without a signal")
+        stats = _summarize_onledger_run(book, orders, None, years, 0, window, name)
+        holds = holding_periods(orders)
+        episodes.append(holds.assign(window=window, policy=name))
+        pnl = (book.nav.iloc[-1]**exponent - 1) * 100
+        rows.append(dict(
+            window=window, policy=name, unit="CAGR" if annualize else "cumulative",
+            return_pct=pnl, passive_pct=benchmark, excess_pp=pnl - benchmark,
+            mdd_pct=stats["mdd_onledger10m_pct"], liquidations=stats["liqs"],
+            entries=len(holds), over_24h=holds.hours.gt(24).sum(), median_days=holds.hours.median()/24,
+            terminal=holds.reason.eq("terminal").sum(), active_pct=stats["active_pct"],
+            fees_cum_pct=stats["total_cost_pct"], turnover_annual_x=stats["ann_turnover_x"],
+            funding_cum_pct=100*book.funding.sum(),
+        ))
+        if name == primary:
+            sources = funding_by_source(panels, histories, orders, book).assign(window=window)
+        if name == primary and annualize:
+            for block in (30, 5):
+                compare = _paired_block_bootstrap(
+                    book.nav, passive, orders, orders.iloc[:0], block_days=block, cagr_decimals=6)
+                paired.append(dict(window=window, block=block, **compare))
+    path = pd.DataFrame(navs).assign(window=window).rename_axis("hour_utc").reset_index()
+    return dict(performance=pd.DataFrame(rows), paired=pd.DataFrame(paired),
+                attribution=pd.DataFrame([fixed]), funding_sources=sources, nav=path,
+                holdings=pd.concat([e for e in episodes if not e.empty] or episodes[:1], ignore_index=True))
+
+
+def combine_windows(runs):
+    tables = {}
+    for key in runs[0]:
+        frames = [r[key] for r in runs if not r[key].empty]
+        tables[key] = pd.concat(frames, ignore_index=True) if frames else runs[0][key]
+    result, intervals = tables["performance"], tables["paired"]
+    lower = intervals.loc[intervals.window == "Main", "cagr_ci_lo_pp"]
+    gate = (len(lower) == 2 and lower.gt(0).all()
+            and result.loc[(result.window == "Main") & (result.policy == "medium"), "excess_pp"].item() > 0)
+    tables["decision"] = pd.DataFrame([{"candidate_for_forward_test": gate}])
+    return tables
+
+
 def run(directory=DIRECTORY):
     ctx, tier, forecasts, sources, histories = prepare()
-    by_source = []
-    rows, paired, fixed, diagnostics, episodes, signals, paths, original = [], [], [], [], [], [], [], []
+    diagnostics, signals, original, runs = [], [], [], []
     for window, start, end in WINDOWS:
         token = ctx["token_h"].loc[start:end]
         wire = ctx["wire"].loc[start:end]
-        years = len(token) / HOURS_PER_YEAR
-        passive = (1 + token).cumprod()
-        annualize = window != "November"
-        exponent = 1 / years if annualize else 1.0
-        benchmark = (passive.iloc[-1]**exponent - 1) * 100
         # All arms use the exact same event ordering, leverage constraints and calendar.
         common = (ctx, tier, "kr_fedwire", True, start, end)
         ou = _build_realistic_panels(*common, signal_mode="ou_cost_amort", use_raw_funding_events=True)
@@ -164,52 +228,12 @@ def run(directory=DIRECTORY):
             apply_rule(panel, daily, tier["feasible_schedules"]["kr_fedwire"][sym])
             signals.append(daily.assign(window=window).rename_axis("fill_ts").reset_index())
         diagnostics.extend(dict(window=window, **item) for item in forecast_errors(days, end))
-        base, _ = replay(net, token, wire, oes=False)
-        attr = _fixed_order_attribution(base, token, CUSTODY_H, years, window, "net_carry")
-        net_income = (base.idle_accrual_base + base.margin_accrual_base) @ (token - CUSTODY_H)
-        fixed.append(dict(
-            window=window, unit="CAGR" if annualize else "cumulative",
-            passive_pct=benchmark, usdt_pct=(base.nav.iloc[-1]**exponent - 1) * 100,
-            fixed_yield_pct=((base.nav.iloc[-1] + net_income)**exponent - 1) * 100,
-            **{k: attr[k] for k in ("idle_yield_cum_bp", "margin_yield_cum_bp", "margin_share_pct")},
-        ))
-        navs = {"passive": passive, "usdt": base.nav}
-        for name, panels, fee in (("net_carry", net, "low"), ("ou", ou, "low"), ("medium", net, "medium")):
-            book, orders = replay(panels, token, wire, fee_tier=fee)
-            navs[name] = book.nav
-            stats = _summarize_onledger_run(book, orders, None, years, 0, window, name)
-            holds = holding_periods(orders)
-            if not holds.empty:
-                episodes.append(holds.assign(window=window, policy=name))
-            pnl = (book.nav.iloc[-1]**exponent - 1) * 100
-            rows.append(dict(
-                window=window, policy=name, unit="CAGR" if annualize else "cumulative",
-                return_pct=pnl, passive_pct=benchmark, excess_pp=pnl - benchmark,
-                mdd_pct=stats["mdd_onledger10m_pct"], liquidations=stats["liqs"],
-                entries=len(holds), over_24h=holds.hours.gt(24).sum(), median_days=holds.hours.median()/24,
-                terminal=holds.reason.eq("terminal").sum(), active_pct=stats["active_pct"],
-                fees_cum_pct=stats["total_cost_pct"], turnover_annual_x=stats["ann_turnover_x"],
-                funding_cum_pct=100*book.funding.sum(),
-            ))
-            if name == "net_carry":
-                by_source.append(funding_by_source(panels, histories, orders, book).assign(window=window))
-            if name == "net_carry" and annualize:
-                for block in (30, 5):
-                    compare = _paired_block_bootstrap(
-                        book.nav, passive, orders, orders.iloc[:0], block_days=block, cagr_decimals=6)
-                    paired.append(dict(window=window, block=block, **compare))
-        paths.append(pd.DataFrame(navs).assign(window=window).rename_axis("hour_utc").reset_index())
-        if annualize:
+        runs.append(compare_window(window, token, wire, histories, net, ou, "net_carry", "ou"))
+        if window != "November":
             original.extend(original_holds(common, token, wire, window))
-    result = pd.DataFrame(rows)
-    intervals = pd.DataFrame(paired)
-    gate = (intervals.loc[intervals.window == "Main", "cagr_ci_lo_pp"].gt(0).all()
-            and result.loc[(result.window == "Main") & (result.policy == "medium"), "excess_pp"].item() > 0)
-    tables = dict(performance=result, paired=intervals, attribution=pd.DataFrame(fixed),
-                  predictions=pd.concat(signals), errors=pd.DataFrame(diagnostics), sources=sources,
-                  holdings=pd.concat(episodes), original_hourly_holdings=pd.concat(original),
-                  nav=pd.concat(paths), funding_sources=pd.concat(by_source),
-                  decision=pd.DataFrame([{"candidate_for_forward_test": gate}]))
+    tables = combine_windows(runs)
+    tables.update(predictions=pd.concat(signals), errors=pd.DataFrame(diagnostics),
+                  sources=sources, original_hourly_holdings=pd.concat(original))
     directory.mkdir(parents=True, exist_ok=True)
     for key, frame in tables.items():
         frame.to_csv(directory / f"{key}.csv", index=False)
