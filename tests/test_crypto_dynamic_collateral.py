@@ -684,6 +684,51 @@ def test_raw_funding_requires_complete_matching_hourly_panel(tmp_path):
             load(invalid)
 
 
+def test_market_funding_uses_calendar_hours_and_equal_coin_weights():
+    from finda_perp.experiments.crypto_conference_validation import _market_funding_rates
+
+    idx = pd.date_range("2024-12-31 20:00Z", periods=8, freq="h")
+    events = {s: pd.Series([()] * 8, index=idx) for s in ("BTC", "SOL")}
+    events["BTC"].iloc[4] = ((1, 0.0001, 10),)
+    events["SOL"].iloc[0] = ((0, -0.0003, 5),)
+    events["SOL"].iloc[2] = ((0, 0.0001, 5),)
+    window = [("test", idx[0], idx[-1])]
+    rates = _market_funding_rates(events, window).set_index("period")
+    assert rates.loc["full", "equal_weight_apr_pct"] == pytest.approx(-0.0001 / 2 * 8760 / 8 * 100)
+    assert rates.loc["2024", "hours"] == 4
+    assert rates.loc["2025", "BTC_apr_pct"] == pytest.approx(0.0001 * 8760 / 4 * 100)
+    with pytest.raises(ValueError, match="calendar"):
+        _market_funding_rates({"BTC": events["BTC"].drop(idx[5])}, window)
+
+
+def test_funding_parity_uses_terminal_cash_and_held_notional():
+    from finda_perp.experiments.crypto_conference_validation import _funding_attribution
+
+    idx = pd.date_range("2024-01-01", periods=8760, freq="h", tz="UTC")
+    token = pd.Series(0.0, index=idx)
+    token.iloc[[0, -1]] = 0.02
+    book = pd.DataFrame(dict(nav=1.0, funding=0.0, fees=0.0, idle_yield=0.0, margin_yield=0.0,
+                             crypto_short=0.5), index=idx)
+    book.loc[idx[0], ["funding", "fees"]] = [0.01, 0.01]  # Net zero, both contributions must survive.
+    book.loc[idx[1], ["funding", "margin_yield"]] = [-0.005, 0.005]
+    book.loc[idx[-1], ["nav", "funding"]] = [1.03, 0.03]
+    row = _funding_attribution(book, token, "test", "ou", "test", 1_000_000)
+    assert row["excess_cagr_pp"] == pytest.approx(-1.04)
+    assert row["fees_cagr_pp"] == pytest.approx(-0.03 / np.log1p(0.03))
+    assert row["other_cagr_pp"] == pytest.approx(0.0)
+    assert row["funding_usd"] == pytest.approx(35_000)
+    assert row["held_funding_apr_pct"] == pytest.approx(7.0)
+    assert row["breakeven_funding_apr_pct"] == pytest.approx(9.08)
+    assert row["required_funding_usd"] == pytest.approx(45_400)
+    assert row["short_usd_years"] * row["breakeven_funding_apr_pct"] / 100 - row["funding_usd"] == pytest.approx(10_400)
+    flat = _funding_attribution(book.assign(nav=1.0), token * 0, "test", "ou", "test", 1.0)
+    assert flat["funding_cagr_pp"] == pytest.approx(3.5)
+    with pytest.raises(ValueError, match="short exposure"):
+        _funding_attribution(book.assign(crypto_short=0.0), token, "test", "ou", "test", 1.0)
+    with pytest.raises(ValueError, match="hours"):
+        _funding_attribution(book, token.shift(freq="h"), "test", "ou", "test", 1.0)
+
+
 def test_future_perturbation_invariance_all_signals(monkeypatch, tmp_path):
     """Mutating future prices/funding/vol/DTB3 (including t0 intra-bar close/high) leaves signals, schedules, and pre-t0 orders/NAV identical."""
     import finda_perp.experiments.crypto_conference_validation as ccv

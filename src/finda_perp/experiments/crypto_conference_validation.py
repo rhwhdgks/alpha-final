@@ -386,6 +386,75 @@ def _fixed_order_attribution(
     }
 
 
+def _market_funding_rates(events: dict[str, pd.Series], windows: list[tuple]) -> pd.DataFrame:
+    """Sum signed settlements per coin, then annualize over calendar hours including non-events."""
+    hourly = pd.DataFrame({
+        sym: series.map(lambda settlements: sum(rate for _, rate, _ in settlements))
+        for sym, series in events.items()
+    })
+    rows = []
+    for window, start, end in windows:
+        panel = hourly.loc[start:end]
+        if not panel.index.equals(pd.date_range(start, end, freq="h")) or not np.isfinite(panel).all().all():
+            raise ValueError("Incomplete hourly funding calendar")
+        for period, block in [("full", panel), *panel.groupby(panel.index.year)]:
+            rates = block.mean() * HOURS_PER_YEAR * 100
+            rows.append({
+                "window": window, "period": str(period),
+                "start_utc": block.index[0].isoformat(), "end_utc": block.index[-1].isoformat(),
+                "hours": len(block), "equal_weight_apr_pct": rates.mean(),
+                **{f"{sym}_apr_pct": rate for sym, rate in rates.items()},
+            })
+    return pd.DataFrame(rows)
+
+
+def _funding_attribution(
+    book: pd.DataFrame, token_h: pd.Series, window: str, signal: str, policy: str, aum_usd: float,
+) -> dict:
+    """Link hourly contributions to CAGR and price the terminal cash gap on the original short path."""
+    if book.empty or not book.index.equals(token_h.index) or not np.isfinite(token_h).all():
+        raise ValueError("Passive and strategy hours must match")
+    columns = ["nav", "crypto_short", "funding", "fees", "idle_yield", "margin_yield"]
+    if not np.isfinite(book[columns]).all().all():
+        raise ValueError("Nonfinite funding attribution inputs")
+    nav = book.nav
+    short_years = book.crypto_short.sum() / HOURS_PER_YEAR
+    if short_years <= 0 or (book.crypto_short < 0).any() or (nav <= 0).any() or (token_h <= -1).any():
+        raise ValueError("Need positive wealth and short exposure to quote a funding rate")
+
+    # Both paths start at NAV 1. Use the limiting ratio of one for zero-return hours and years.
+    prior = nav.shift(fill_value=1.0)
+    ret = (nav / prior - 1).to_numpy()
+    log_ret = np.log1p(ret)
+    ann_log = log_ret.mean() * HOURS_PER_YEAR
+    cagr = np.expm1(ann_log)
+    link = np.divide(log_ret, ret, out=np.ones_like(ret), where=ret != 0)
+    link *= cagr / ann_log if ann_log != 0 else 1.0
+    flows = pd.DataFrame({
+        "funding": book.funding, "fees": -book.fees, "net_yield": book.idle_yield + book.margin_yield,
+    })
+    flows["other"] = nav - prior - flows.sum(axis=1)
+    contributions = flows.div(prior, axis=0).mul(link, axis=0).mean() * HOURS_PER_YEAR * 100
+    np.testing.assert_allclose(contributions.sum(), cagr * 100, atol=1e-8, rtol=0)
+
+    # Keep trades, costs and liquidations fixed. Do not reinvest the hypothetical difference.
+    passive_end = (1.0 + token_h).prod()
+    passive_cagr = passive_end ** (HOURS_PER_YEAR / len(book)) - 1
+    gap = passive_end - nav.iloc[-1]
+    funding = book.funding.sum()
+    return {
+        "window": window, "signal_mode": signal, "policy": policy,
+        "oes_cagr_pct": cagr * 100, "passive_cagr_pct": passive_cagr * 100,
+        "excess_cagr_pp": (cagr - passive_cagr) * 100,
+        **{f"{k}_cagr_pp": v for k, v in contributions.items()},
+        "mean_short_nav_pct": (book.crypto_short / nav).mean() * 100,
+        "short_usd_years": short_years * aum_usd, "funding_usd": funding * aum_usd,
+        "required_funding_usd": (funding + gap) * aum_usd, "passive_minus_oes_end_usd": gap * aum_usd,
+        "held_funding_apr_pct": funding / short_years * 100,
+        "breakeven_funding_apr_pct": (funding + gap) / short_years * 100,
+    }
+
+
 def run_conference_validation(directory: Path = OUT, write_outputs: bool = True) -> dict[str, pd.DataFrame]:
     """Run all audit-hardened on-ledger conference validations and save CSV tables."""
     ctx = prepare_crypto_context()
@@ -441,6 +510,8 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
         ("Stress_PreBUIDL_3.0yr_21Apr_24Mar", START, pd.Timestamp("2024-03-31 23:00Z")),
     ]
 
+    market_funding_df = _market_funding_rates(ctx["funding_events_map"], windows)
+    funding_rows: list[dict] = []
     real_rows: list[dict] = []
     liq_event_rows: list[dict] = []
     run_cache: dict[tuple[str, str], tuple[pd.Series, pd.DataFrame]] = {}
@@ -478,6 +549,8 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
                 _summarize_onledger_run(bko, ords, bk0, nyrs, pass_cagr, w_name, label, buffer_pct=5.0)
             )
             run_cache[(w_name, label)] = (bko["nav"], ords)
+            if label == "Krestenko_Fedwire_AlphaL":
+                funding_rows.append(_funding_attribution(bko, sub_t, w_name, "zero_cross", label, aum_10m))
             if label in ("Krestenko_Fedwire_AlphaL", "Krestenko_Fedwire_NextOpen24h_AlphaL"):
                 usdt_bk_cache[(w_name, label)] = bk0
             for lr in ords[ords["kind"] == "liquidation"].itertuples(index=False):
@@ -827,6 +900,8 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
                 np.testing.assert_allclose(bko[ACCT_COLS].sum(axis=1), bko.nav, rtol=0.0, atol=1e-9)
                 signal_rows.append(_summarize_onledger_run(bko, ords, bk0, nyrs, pass_cagr, w_name, label, buffer_pct=5.0))
                 signal_cache[label] = (bko["nav"], ords)
+                if label == "Krestenko_Fedwire_AlphaL":
+                    funding_rows.append(_funding_attribution(bko, sub_t, w_name, signal, label, aum_10m))
             for block_d in (5, 30):
                 for pa, pb in [
                     ("Krestenko_Fedwire_AlphaL", "Fixed_4x"),
@@ -905,6 +980,7 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
                     row["oes_cagr_unrounded_pct"] = float((bko.nav.iloc[-1] ** (1.0 / nyrs) - 1.0) * 100.0)
                     ft_rows.append(row)
     funding_timing_df = pd.DataFrame(ft_rows)
+    funding_attribution_df = pd.DataFrame(funding_rows)
 
     if write_outputs:
         directory.mkdir(parents=True, exist_ok=True)
@@ -922,6 +998,8 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
         ou_bootstrap_df.to_csv(directory / "crypto_onledger_ou_bootstrap.csv", index=False)
         signal_bootstrap_df.to_csv(directory / "crypto_onledger_signal_bootstrap.csv", index=False)
         funding_timing_df.to_csv(directory / "crypto_onledger_funding_timing_sensitivity.csv", index=False)
+        market_funding_df.to_csv(directory / "crypto_onledger_market_funding.csv", index=False)
+        funding_attribution_df.to_csv(directory / "crypto_onledger_funding_attribution.csv", index=False)
 
     return {
         "realistic": realistic_df,
@@ -938,6 +1016,8 @@ def run_conference_validation(directory: Path = OUT, write_outputs: bool = True)
         "ou_bootstrap": ou_bootstrap_df,
         "signal_bootstrap": signal_bootstrap_df,
         "funding_timing": funding_timing_df,
+        "market_funding": market_funding_df,
+        "funding_attribution": funding_attribution_df,
     }
 
 
@@ -967,3 +1047,6 @@ if __name__ == "__main__":
     print(res["signal_bootstrap"].to_string(index=False))
     print("\n=== 9. Raw Binance Millisecond Funding Timing Sensitivity ===")
     print(res["funding_timing"][["signal_mode", "window", "policy", "funding_order", "oes_onledger10m_cagr_pct", "mdd_onledger10m_pct", "liqs"]].to_string(index=False))
+    print("\n=== 10. Market funding and fixed-path parity with passive Treasury tokens ===")
+    print(res["market_funding"].to_string(index=False))
+    print(res["funding_attribution"].to_string(index=False))

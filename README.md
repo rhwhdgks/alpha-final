@@ -18,6 +18,12 @@ OU와 Zero는 같은 7일 초과펀딩을 쓴다. Zero는 부호가 바뀌면 �
 
 활성 시간은 한 종목 이상 숏을 보유한 시간의 비율이다. 회전율은 초기자본 대비 한쪽 거래대금의 연환산 배수이고, 누적 거래비용은 초기자본 대비 수수료·시장충격 등의 합계다. 수탁비는 담보 수익에서 별도로 뺀다.
 
+## 비용을 줄인 OU가 왜 단순 보유에 못 미쳤나
+
+동적 제어를 적용한 OU의 국채토큰 단순 보유 대비 연복리 차이는 위기장 **+4.02%p**에서 본표본 **−0.36%p**로 바뀌었다. 5종 동일가중 연환산 펀딩률은 8.82%에서 4.61%로, 순자산 대비 평균 숏 비중은 50.85%에서 41.72%로 낮아졌다. OU 연복리에서 펀딩이 기여한 몫은 7.58%p에서 3.28%p로 줄었다.
+
+본표본 944일 동안 OU가 받은 순펀딩은 모형상 862,417달러다. 주문·비용·청산을 그대로 두고 국채토큰 단순 보유와 최종 잔액을 맞추려면 **97,439달러**가 더 필요했다. 보유한 숏 명목액과 시간으로 환산하면 수취 연율 7.65%, 손익분기 연율 8.51%다. 이 수치는 해당 포지션의 사후 계산이며 시장 평균에 적용할 매매 기준으로 검증하지 않았다. [손익 분해와 계산식](docs/executive_summary.md#funding-parity)
+
 ## 신호 변경과 운용 정책 변경의 차이
 
 위기장은 2021년 4월 1일~2024년 3월 31일이다. 당시에도 같은 담보를 쓸 수 있었다고 가정했다. 표의 차이는 반올림 전 경로에서 계산했다.
@@ -56,4 +62,4 @@ python -m pytest -q
 python -m finda_perp.experiments.crypto_conference_validation
 ```
 
-[원장](src/finda_perp/strategies/common_capital.py) · [신호와 금리](src/finda_perp/experiments/crypto_dynamic_collateral.py) · [검증 코드와 CSV 14개](src/finda_perp/experiments/crypto_conference_validation.py) · [재현 노트북](notebooks/04_crypto_dynamic_collateral_krestenko.ipynb) · [감사 기록](docs/verification_audit_log.md) · [과거 15종 연구](docs/archive_equity_15asset_summary.md)
+[원장](src/finda_perp/strategies/common_capital.py) · [신호와 금리](src/finda_perp/experiments/crypto_dynamic_collateral.py) · [검증 코드와 CSV 16개](src/finda_perp/experiments/crypto_conference_validation.py) · [재현 노트북](notebooks/04_crypto_dynamic_collateral_krestenko.ipynb) · [감사 기록](docs/verification_audit_log.md) · [과거 15종 연구](docs/archive_equity_15asset_summary.md)
