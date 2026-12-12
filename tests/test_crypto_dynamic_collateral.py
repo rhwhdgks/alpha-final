@@ -848,3 +848,16 @@ def test_paired_bootstrap_retains_small_differences_and_counts_utc_days():
     assert result["obs_cagr_diff_pp"] == result["cagr_ci_lo_pp"] == result["cagr_ci_hi_pp"] == 0.0005
     with pytest.raises(ValueError, match="matching"):
         _paired_block_bootstrap(a, b.drop(days[4]), orders, empty)
+
+
+def test_he_sensitivity_changes_only_the_daily_entry_cost():
+    from finda_perp.experiments.crypto_he_sensitivity import _entry_rule
+
+    times = pd.date_range("2024-04-01 15:00Z", periods=5, freq="24h").append(
+        pd.DatetimeIndex(["2024-04-06 16:00Z"])
+    )
+    rho = pd.Series([0.50, 0.60, 0.80, 0.80, np.nan, 2.0], index=times)
+    cost = pd.Series([4, 4, 4, 3.5, 4, 4], index=times) * 1e-4
+    assert _entry_rule(rho, cost, "base").tolist() == [False, True, True, True, False, False]
+    assert _entry_rule(rho, cost, "floor").tolist() == [False, False, True, True, False, False]
+    assert _entry_rule(rho, cost, "impact2m").tolist() == [False, False, False, True, False, False]

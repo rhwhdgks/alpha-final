@@ -2,11 +2,26 @@
 
 BTC·ETH·SOL·XRP·DOGE 현물을 사고 같은 수량의 무기한선물을 매도했다. 초기자본 1,000만 달러, 거래소 현금 목표 5%로 **진입 신호, 증거금 관리, 국채토큰 담보 이자**를 따로 비교했다.
 
-**본표본에서 OU 비용 밴드는 거래를 줄였고, 위기장에서 동적 제어는 청산을 줄였다.** 본표본의 세 신호 모두 장외담보(OES) 운용 비용을 뺀 뒤 국채토큰 단순 보유 모형의 연 3.99%를 밑돌았다. 실제 주문·청산 기록이 없는 과거 모의실험이다.
+**본표본에서는 국채토큰 단순 보유가 세 가지 캐리 전략을 모두 앞섰다.** OU 비용 밴드는 잦은 매매를 줄였지만, 펀딩 수익이 줄어든 기간에는 비용 절감만으로 단순 보유를 넘지 못했다. 아래는 실제 체결·청산 기록 없이 계산한 과거 모의실험이다.
+
+## 같은 자본을 어디에 운용했나
+
+| 운용 방식 | 본표본 연복리 | 위기장 연복리 |
+|---|---:|---:|
+| 국채토큰 단순 보유 모형 | **3.99%** | 2.61% |
+| He 일별 베이시스 경계 | 0.69% → 3.86% | 2.19% → 3.84% |
+| OU 비용 상각 밴드 | 1.96% → 3.63% | 5.65% → **6.63%** |
+| Zero-Crossing | 0.10% → 1.88% | 2.31% → 3.28% |
+
+화살표는 **무이자 USDT → 국채토큰 장외담보(OES)** 순서다. 동일한 신호와 위험 정책으로 각각 다시 운용했다. 이자만의 기여는 [동일 주문을 유지한 별도 계산](docs/executive_summary.md#fixed-orders)으로 구분했다.
+
+**공통 운용 규칙**은 변동성과 송금 대기시간에 따른 1~4배 동적 배율, 거래소 현금 목표 5%, 증거금 부족 시 현금 보충 후 현물·선물 동시 비상감액이다. 국채토큰에는 연 펀드 비용 20bp를 반영하고 장외담보로 쓸 때만 연 수탁비 25bp를 추가했다.
+
+**신호 비교**에서 OU와 Zero는 직전 7일의 실현 펀딩을, He는 직전 현선물 가격 차이를 쓴다. 세 신호 모두 미래 펀딩률을 직접 예측하지 않는다. He의 저수수료 가정과 [진입 비용 민감도](docs/executive_summary.md#he-entry)를 구분해 기록했다.
 
 ## 본표본에서 얼마나 자주 거래했나
 
-2024년 4월 1일~2026년 10월 31일. 아래 세 행 모두 변동성과 송금 대기시간에 따라 목표 배율을 조절하고, 증거금이 부족하면 현금 보충과 비상감액을 순서대로 시도했다.
+2024년 4월 1일~2026년 10월 31일의 944일을 비교했다.
 
 | 진입·종료 신호 | 활성 시간 | 연 회전율 | 누적 거래비용 | OES 연복리 | 최대낙폭 | 모형 청산 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -60,6 +75,9 @@ Python 3.10 이상에서 `python -m pip install -e ".[dev]"`로 설치한다. �
 ```bash
 python -m pytest -q
 python -m finda_perp.experiments.crypto_conference_validation
+python -m finda_perp.experiments.crypto_he_sensitivity
 ```
+
+두 번째 명령은 본문 검증표 16개를 만들고, 마지막 명령은 He의 진입 경계와 정산 방식을 바꾼 사후 점검표 `crypto_onledger_he_entry_sensitivity.csv`를 별도로 만든다.
 
 [원장](src/finda_perp/strategies/common_capital.py) · [신호와 금리](src/finda_perp/experiments/crypto_dynamic_collateral.py) · [검증 코드와 CSV 16개](src/finda_perp/experiments/crypto_conference_validation.py) · [재현 노트북](notebooks/04_crypto_dynamic_collateral_krestenko.ipynb) · [감사 기록](docs/verification_audit_log.md) · [과거 15종 연구](docs/archive_equity_15asset_summary.md)
