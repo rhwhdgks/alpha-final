@@ -22,6 +22,7 @@ import pandas as pd
 from scipy.optimize import brentq
 from scipy.special import erfc
 
+from finda_perp.collateral.calendar import build_fedwire_open_dates
 from finda_perp.experiments.carry_robustness_and_empirical import load_asset_panels
 from finda_perp.experiments.crypto_carry_overlay import SYMBOLS
 from finda_perp.strategies.arb_replication import FEE_TIERS, HOURS_PER_YEAR
@@ -73,10 +74,23 @@ def krestenko_alpha_star(
     return float(brentq(lambda a: krestenko_pi_liq(a, sig, h_yr, theta_f) - eps, lo, hi, xtol=1e-6))
 
 
-def fedwire_horizon_hours(clock: pd.DatetimeIndex, min_hours: float = 24.0) -> pd.Series:
-    """Strictly calendar-known hours from each bar `t` until next Fedwire-open bar (floored at `min_hours`)."""
-    # Extend 10 days past end so terminal bars always see the exact next official Fedwire opening.
-    ext_clock = pd.date_range(clock[0], clock[-1] + pd.Timedelta(days=10), freq="h")
+def fedwire_horizon_hours(
+    clock: pd.DatetimeIndex, min_hours: float = 24.0, mode: str = "closed_only"
+) -> pd.Series:
+    """Strictly calendar-known Fedwire collateral risk horizon in hours.
+
+    Modes:
+    - `closed_only`: hours from bar `t` until the next Fedwire-open bar, floored at `min_hours`
+      (always `min_hours` whenever Fedwire is currently open; measures off-wire wait only).
+    - `next_rebal_open`: `min{u >= min_hours : FedwireOpen(t + u) == True}` — exact hours until
+      the first Fedwire-open bar at or after the `min_hours` (24h) rebalance cadence
+      (e.g. Friday 15:00 UTC -> Monday 01:00 UTC = 58h; Monday US holiday -> 82h).
+    """
+    if mode not in ("closed_only", "next_rebal_open"):
+        raise ValueError(f"Unsupported fedwire_horizon_hours mode: {mode}")
+    min_step = int(round(float(min_hours)))
+    # Extend 14 days past end so terminal bars always see the exact next official Fedwire opening.
+    ext_clock = pd.date_range(clock[0], clock[-1] + pd.Timedelta(days=14), freq="h")
     wire_ext = np.asarray(build_fedwire_hourly_mask(pd.Series(ext_clock)), dtype=bool)
     n_ext = len(ext_clock)
     next_open = np.full(n_ext, n_ext, dtype=int)
@@ -85,8 +99,97 @@ def fedwire_horizon_hours(clock: pd.DatetimeIndex, min_hours: float = 24.0) -> p
         if wire_ext[idx]:
             nxt = idx
         next_open[idx] = nxt
-    wait_h = np.maximum(min_hours, (next_open[: len(clock)] - np.arange(len(clock))).astype(float))
+    base_idx = np.arange(len(clock))
+    if mode == "closed_only":
+        wait_h = np.maximum(float(min_hours), (next_open[: len(clock)] - base_idx).astype(float))
+    else:
+        wait_h = (next_open[base_idx + min_step] - base_idx).astype(float)
     return pd.Series(wait_h, index=clock, dtype=float)
+
+
+def build_fed_board_open_dates(start_date: str, end_date: str) -> pd.DatetimeIndex:
+    """Official Federal Reserve Board (K.8 / H.15 publication) business days.
+
+    Unlike Fedwire (which stays open on Friday when a fixed holiday falls on Saturday),
+    the Federal Reserve Board observes Saturday fixed holidays on the preceding Friday
+    (e.g., Saturday 2026-07-04 -> Friday 2026-07-03 Board holiday, no H.15 release).
+    """
+    import datetime as dt
+
+    def nth_weekday(yr: int, mo: int, wd: int, n: int) -> dt.date:
+        d = dt.date(yr, mo, 1)
+        return d + dt.timedelta(days=(wd - d.weekday()) % 7 + 7 * (n - 1))
+
+    def last_weekday(yr: int, mo: int, wd: int) -> dt.date:
+        d = dt.date(yr, 12, 31) if mo == 12 else dt.date(yr, mo + 1, 1) - dt.timedelta(days=1)
+        return d - dt.timedelta(days=(d.weekday() - wd) % 7)
+
+    y0 = pd.Timestamp(start_date).year - 1
+    y1 = pd.Timestamp(end_date).year + 1
+    holidays: set[dt.date] = set()
+    for yr in range(y0, y1 + 1):
+        fixed_list = [(1, 1), (7, 4), (11, 11), (12, 25)]
+        if yr >= 2022:
+            fixed_list.append((6, 19))
+        for mo, dy in fixed_list:
+            d = dt.date(yr, mo, dy)
+            if d.weekday() == 6:  # Sunday -> observed Monday
+                holidays.add(d + dt.timedelta(days=1))
+            elif d.weekday() == 5:  # Saturday -> Federal Reserve Board observes preceding Friday
+                holidays.add(d - dt.timedelta(days=1))
+            else:
+                holidays.add(d)
+        holidays.add(nth_weekday(yr, 1, 0, 3))    # MLK Jr. Day
+        holidays.add(nth_weekday(yr, 2, 0, 3))    # Washington's Birthday
+        holidays.add(last_weekday(yr, 5, 0))      # Memorial Day
+        holidays.add(nth_weekday(yr, 9, 0, 1))    # Labor Day
+        holidays.add(nth_weekday(yr, 10, 0, 2))   # Columbus Day
+        holidays.add(nth_weekday(yr, 11, 3, 4))   # Thanksgiving Day
+
+    all_bd = pd.bdate_range(start=start_date, end=end_date, freq="B")
+    return all_bd[~all_bd.isin(pd.DatetimeIndex(sorted(holidays)))]
+
+
+def load_strict_causal_dtb3_hourly(
+    clock: pd.DatetimeIndex,
+    dtb3_csv: Path = Path(__file__).resolve().parents[3] / "data" / "raw" / "crypto_arb" / "fred_dtb3.csv",
+) -> pd.Series:
+    """Load FRED DTB3 (3-month T-bill discount basis proxy) with strict Federal Reserve H.15 publication lag.
+
+    Federal Reserve H.15 publishes observation date `d` on the next Federal Reserve Board (K.8)
+    business day at 16:15 America/New_York (observing Friday holidays for Saturday fixed dates,
+    such as Friday 2026-07-03). Aligning `available_at <= decision_ts (bar_open - 1ms)` eliminates
+    both 00:00 UTC vs 16:15 ET and Fedwire-vs-Board holiday look-ahead.
+    """
+    tb = pd.read_csv(dtb3_csv)
+    tb["obs_date"] = pd.to_datetime(tb["date"], utc=True).dt.date
+    tb["dtb3"] = tb["dtb3"].astype(float)
+    tb = tb.sort_values("obs_date").drop_duplicates("obs_date", keep="last").dropna(subset=["dtb3"])
+    open_dates = set(
+        build_fed_board_open_dates(
+            str(min(tb["obs_date"])),
+            str(max(tb["obs_date"]) + pd.Timedelta(days=14)),
+        ).date
+    )
+    pub_ts = []
+    for d in tb["obs_date"]:
+        pub_d = d + pd.Timedelta(days=1)
+        while pub_d not in open_dates:
+            pub_d = pub_d + pd.Timedelta(days=1)
+        et_ts = pd.Timestamp(pub_d.year, pub_d.month, pub_d.day, 16, 15, tz="America/New_York")
+        pub_ts.append(et_ts.tz_convert("UTC"))
+    tb["available_at"] = pd.DatetimeIndex(pub_ts)
+    dec_df = pd.DataFrame({"decision_ts": clock - pd.Timedelta(milliseconds=1)})
+    aligned = pd.merge_asof(
+        dec_df,
+        tb[["available_at", "dtb3"]].sort_values("available_at"),
+        left_on="decision_ts",
+        right_on="available_at",
+        direction="backward",
+    )
+    if aligned["dtb3"].isna().any():
+        raise RuntimeError("NaN in strictly causal H.15 DTB3 alignment")
+    return pd.Series(aligned["dtb3"].to_numpy(dtype=float), index=clock, dtype=float)
 
 
 def _solve_alpha_grid(sig_series: pd.Series, h_series: pd.Series, eps: float, stress: float, theta_f: float) -> pd.Series:
@@ -117,22 +220,32 @@ def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END)
     clock = pd.date_range(start, end, freq="h", name="time")
     spot_fee, perp_fee = FEE_TIERS["low"]
     wire_s = pd.Series(build_fedwire_hourly_mask(pd.Series(clock)), index=clock)
-    h_fedwire = fedwire_horizon_hours(clock, min_hours=24.0)
+    h_fedwire = fedwire_horizon_hours(clock, min_hours=24.0, mode="closed_only")
+    h_fedwire_next_open = fedwire_horizon_hours(clock, min_hours=24.0, mode="next_rebal_open")
     h_const_24 = pd.Series(24.0, index=clock, dtype=float)
     h_const_3 = pd.Series(3.0, index=clock, dtype=float)
+    dtb3_strict = load_strict_causal_dtb3_hourly(clock)
 
     base_panels: dict[str, pd.DataFrame] = {}
-    lev_schedules: dict[str, dict[str, pd.Series]] = {k: {} for k in ("fixed4", "volcap4", "kr_1d", "kr_fedwire")}
-    feasible_schedules: dict[str, dict[str, pd.Series]] = {k: {} for k in ("kr_1d", "kr_fedwire")}
+    lev_schedules: dict[str, dict[str, pd.Series]] = {
+        k: {} for k in ("fixed4", "volcap4", "kr_1d", "kr_fedwire", "kr_fedwire_next_open")
+    }
+    feasible_schedules: dict[str, dict[str, pd.Series]] = {
+        k: {} for k in ("kr_1d", "kr_fedwire", "kr_fedwire_next_open")
+    }
     alpha_l_map: dict[str, pd.Series] = {}
     bar_stats: dict[str, pd.DataFrame] = {}
     mark_missing_map: dict[str, pd.Series] = {}
+    raw_tradable_map: dict[str, pd.Series] = {}
 
     for sym in SYMBOLS:
         h = histories[sym].set_index("time").copy()
         mark_missing_map[sym] = (h["M_open"].isna() | h["M_high"].isna() | h["M_close"].isna()).reindex(clock, fill_value=False).astype(bool)
+        # P0-3: Separate valuation repair from tradability so missing raw S_open/F_open bars never execute at M_open
+        raw_tradable = (h["S_open"].notna() & h["F_open"].notna()).reindex(clock, fill_value=False).astype(bool)
+        raw_tradable_map[sym] = raw_tradable
 
-        # Contemporaneous cross-feed price repair (zero stale ffill across live trading days)
+        # Contemporaneous cross-feed price repair for valuation only (zero stale ffill across live trading days)
         h["M_open"] = h["M_open"].fillna(h["F_open"])
         h["M_high"] = h["M_high"].fillna(h["F_high"])
         h["M_low"] = h["M_low"].fillna(h["F_low"])
@@ -159,14 +272,17 @@ def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END)
 
         a_1d = _solve_alpha_grid(sig_daily, h_const_24, eps=0.001, stress=1.5, theta_f=0.005)
         a_fw = _solve_alpha_grid(sig_daily, h_fedwire, eps=0.001, stress=1.5, theta_f=0.005)
+        a_fw_next = _solve_alpha_grid(sig_daily, h_fedwire_next_open, eps=0.001, stress=1.5, theta_f=0.005)
         a_l_raw = _solve_alpha_grid(sig_daily, h_const_3, eps=1e-4, stress=1.5, theta_f=0.005)
 
         # Enforce Krestenko risk-budget feasibility on entry: never open when even 1x (alpha=0.50) breaches eps=0.001
         feasible_schedules["kr_1d"][sym] = (a_1d <= 0.50).astype(bool)
         feasible_schedules["kr_fedwire"][sym] = (a_fw <= 0.50).astype(bool)
+        feasible_schedules["kr_fedwire_next_open"][sym] = (a_fw_next <= 0.50).astype(bool)
 
         lev_1d = ((1.0 - a_1d) / a_1d).clip(lower=1.0, upper=4.0)
         lev_fw = ((1.0 - a_fw) / a_fw).clip(lower=1.0, upper=4.0)
+        lev_fw_next = ((1.0 - a_fw_next) / a_fw_next).clip(lower=1.0, upper=4.0)
         lev_v4 = (
             pd.Series(compute_vol_only_leverage_schedule(h.reset_index(), k_sigma=5.0, l_max=4.0), index=h.index)
             .shift(1)
@@ -182,6 +298,7 @@ def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END)
         lev_schedules["volcap4"][sym] = lev_v4
         lev_schedules["kr_1d"][sym] = lev_1d
         lev_schedules["kr_fedwire"][sym] = lev_fw
+        lev_schedules["kr_fedwire_next_open"][sym] = lev_fw_next
 
         w = h.loc[start:end]
         # Repair missing 2021-2023 funding_mark using contemporaneous M_open -> F_open so zero real funding events are dropped
@@ -191,10 +308,10 @@ def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END)
             raise ValueError(f"[{sym}] Residual NaN in funding settlement price on funded bars")
         fund_cash = (funding_px.loc[has_f] * w.loc[has_f, "fr"]).reindex(clock, fill_value=0.0)
 
-        # Strictly causal 7-day rolling annualized funding vs D+1 lagged DTB3 (already lagged in binance_crypto.py)
+        # Strictly causal 7-day rolling annualized funding vs H.15 16:15 ET published DTB3 (discount-basis proxy)
         fr_full = h["fr"].where(h["has_funding"].fillna(False), 0.0).fillna(0.0)
         ann_fr_7d = (fr_full.rolling(168, min_periods=168).sum() * (HOURS_PER_YEAR / 168.0)).shift(1).loc[clock]
-        rf_7d = h["dtb3"].loc[clock].ffill().fillna(0.0)
+        rf_7d = dtb3_strict
         ex_fr = ann_fr_7d - rf_7d
         is_15 = pd.Series(clock.hour == 15, index=clock)
 
@@ -231,25 +348,25 @@ def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END)
                 "dividend_per_unit": 0.0,
                 "enter": (is_15 & ex_fr.gt(0.03)).fillna(False),
                 "exit": (is_15 & ex_fr.le(-0.03)).fillna(False),
-                "trade": True,
+                "trade": raw_tradable,
                 "rebalance": True,
                 "fill_at_close": False,
                 "leverage": lev_fw,
                 "spot_fee": spot_fee,
                 "perp_fee": perp_fee,
                 "mmr": 0.005,
-                "rf_h": w.dtb3 / HOURS_PER_YEAR,
+                "rf_h": dtb3_strict / HOURS_PER_YEAR,
             },
             index=clock,
         )
 
-    # Strictly causal D+1 lagged DTB3 (already lagged in binance_crypto.py) - 20bp BUIDL fee proxy
-    dtb3_lag = histories["BTCUSDT"].set_index("time")["dtb3"].ffill().reindex(clock).ffill().fillna(0.0)
-    token_h = pd.Series(np.expm1(np.log1p((dtb3_lag - 0.0020).clip(lower=0.0)) / HOURS_PER_YEAR), index=clock)
+    # Strictly causal H.15 16:15 ET published DTB3 (discount-basis proxy) - 20bp BUIDL management fee proxy
+    token_h = pd.Series(np.expm1(np.log1p((dtb3_strict - 0.0020).clip(lower=0.0)) / HOURS_PER_YEAR), index=clock)
     return {
         "clock": clock,
         "wire": wire_s,
         "h_fedwire": h_fedwire,
+        "h_fedwire_next_open": h_fedwire_next_open,
         "token_h": token_h,
         "no_yield": pd.Series(0.0, index=clock),
         "base_panels": base_panels,
@@ -258,6 +375,7 @@ def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END)
         "alpha_l_map": alpha_l_map,
         "bar_stats": bar_stats,
         "mark_missing_map": mark_missing_map,
+        "raw_tradable_map": raw_tradable_map,
     }
 
 

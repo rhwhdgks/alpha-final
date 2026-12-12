@@ -1,6 +1,6 @@
 # 검증 · 회계 · 방법론 감사 및 수정 기록 (`verification_audit_log.md`)
 
-> 최종 갱신: `2026-12-06` · 대상 모듈: `strategies/carry_sim.py`, `strategies/equity_carry_sim.py`, `experiments/carry_vol_only.py`, `experiments/carry_dynamic_buffer_and_unwind.py`, `experiments/equity_carry_and_shared_pool.py`, `tests/test_carry_sim.py`, `tests/test_equity_carry.py`
+> 최종 갱신: `2026-12-12` · 대상 모듈: `strategies/common_capital.py`, `experiments/crypto_dynamic_collateral.py`, `experiments/crypto_conference_validation.py`, `strategies/carry_sim.py`, `strategies/equity_carry_sim.py`, `tests/test_crypto_dynamic_collateral.py`, `tests/test_common_capital.py`
 > §1–3은 12월 5일의 감사 기록(당시 34개 테스트 통과)이다. 12월 6일 원장 변경과 재실행 범위는 §4에 기록했다.
 
 본 문서는 `VolOnly / VolCap4` 동적 레버리지, 두-계정 거래소 현금 버퍼 프론티어, 청산 사건 원장 및 현물 매각 지연 민감도를 구현·검증하는 과정에서 식별된 **코드·회계·통계 P0/P1 결함**과 **수정·회귀 테스트 결과**, 그리고 **보고 가능 주장 범위(Claim Guardrails)**를 기록한다.
@@ -85,7 +85,7 @@
 
 실행 전 커밋 `4d09807`에서 480시간·24시간·모형상 5% 및 비교군을 고정했다. 크립토 5종 모두 6월 29일 하루의 마크 OHLC가 기존 패널에서 비어 있었다. 새 실험의 모든 비교군은 Binance Vision의 각 종목 공식 일별 1시간 압축 파일에서 결측 봉만 복구했다(24봉 × 5종). 종목별 원본 URL·SHA-256과 복구 시각은 새 실험 산출물에 기록했다. 두 시장 모두 평가 구간에 필요한 변동성 이력이 확보되었다. 기존 고정 버퍼 명령도 별도로 실행해 이전 원장의 자산별·일별·사건별·최대 부족·통합 집계 5개 CSV가 바이트 단위로 일치함을 확인했다.
 
-고정 2%에 T+1 매각대금 제약을 주문 수량 결정 때 더 엄격히 반영한 행은 주문 거절 차이를 확인한 뒤 추가한 사후 대조군이다. 원장의 충당 부족은 목표 배율에 대한 부족액이며, 가격 예산 초과율은 고정된 별도 보유 수량으로 평가했다. 회귀 검증에는 선행 가격만 사용, 휴장·첫 보충 시각의 경계, 가용자금 보존, T+1, 결측 시 증액 제한, 청산·체결 순서가 포함된다. [결과 및 검증 범위](executive_summary.md#두-시장에-적용할-버퍼) · [산출물 검증 해시](../results/benchmarks/manifest.json)
+고정 2%에 T+1 매각대금 제약을 주문 수량 결정 때 더 엄격히 반영한 행은 주문 거절 차이를 확인한 뒤 추가한 사후 대조군이다. 원장의 충당 부족은 목표 배율에 대한 부족액이며, 가격 예산 초과율은 고정된 별도 보유 수량으로 평가했다. 회귀 검증에는 선행 가격만 사용, 휴장·첫 보충 시각의 경계, 가용자금 보존, T+1, 결측 시 증액 제한, 청산·체결 순서가 포함된다. [결과 및 검증 범위](archive_equity_15asset_summary.md#두-시장에-적용할-버퍼) · [산출물 검증 해시](../results/benchmarks/manifest.json)
 
 ## 공통 자본 주문 원장 검산
 
@@ -95,7 +95,7 @@
 
 ## 공통 자본 원장의 금리·버퍼·체결비용 검수
 
-BUIDL 이더리움 기관 클래스의 전일 APY 187개(5월 17일~11월 19일)를 공개 관측값과 대조했다. 공급자가 일별 금리를 복리로 연환산하므로 공통 원장의 시간당 환산식과 전액 보유 기준선을 함께 수정했다. 하루 복리로 원래의 일수익률이 복원되는지 회귀 테스트를 추가했다. 동일 원장의 버퍼 0%·2%·5%, 두 잔고 이자 귀속, 양쪽 체결금액과 시간봉 표시 평가의 한계를 검수했다. 원자료는 로컬 입력이며 저장소에는 재현 코드, 숫자표와 결과 파일 해시를 제공한다. [검수 결과](executive_summary.md#공통-원장의-버퍼와-실행비용-검수) · [검증 해시](../results/benchmarks/manifest.json)
+BUIDL 이더리움 기관 클래스의 전일 APY 187개(5월 17일~11월 19일)를 공개 관측값과 대조했다. 공급자가 일별 금리를 복리로 연환산하므로 공통 원장의 시간당 환산식과 전액 보유 기준선을 함께 수정했다. 하루 복리로 원래의 일수익률이 복원되는지 회귀 테스트를 추가했다. 동일 원장의 버퍼 0%·2%·5%, 두 잔고 이자 귀속, 양쪽 체결금액과 시간봉 표시 평가의 한계를 검수했다. 원자료는 로컬 입력이며 저장소에는 재현 코드, 숫자표와 결과 파일 해시를 제공한다. [검수 결과](archive_equity_15asset_summary.md#공통-원장의-버퍼와-실행비용-검수) · [검증 해시](../results/benchmarks/manifest.json)
 
 ---
 
@@ -154,3 +154,7 @@ BUIDL 이더리움 기관 클래스의 전일 APY 187개(5월 17일~11월 19일)
 - **2026-12-10 (학회 제출용 온레저 검증 감사 · `crypto_conference_validation.py`)**:
   - **P0 인과성 및 공식 계층 MMR 수정**: (1) 시가 체결 시장충격에서 동시봉(`qvol`, `vol_1h`) 참조 가능성을 원천 차단하고, 완료된 직전 봉(`qvol_prev`, `vol_1h_prev`)이 누락되면 `ValueError`를 발생시키도록 `common_capital.py`를 강제했으며 `crypto_dynamic_collateral.py` bar-0 결측 대체와 사후 충격 함수도 직전 봉 기준으로 통일; (2) 임의 계층 MMR 대신 `2026-12-10` 바이낸스 공개 USDT-M 브래킷 API에서 `BTC · ETH · SOL · XRP · DOGE` 공식 구간표를 추출해 [binance_mmr_brackets_snapshot.json](../data/manifests/binance_mmr_brackets_snapshot.json)에 고정 저장(`BTCUSDT $2M -> $11,500`, `XRPUSDT (2M, 10M] -> 5.0% / cum $58,735`).
   - **P1 온레저 예산·지연 격리·타임스탬프·실측 교차검증**: (1) `_Treasury.plan()` 예산 계산에 동일한 직전 봉 시장충격 산식을 반영해 불필요한 배치 거절 제거; (2) `emergency_fill_lag_bars=1`에서 `emerg_topup_queue`(지연 0, `t+1` 시가 즉시 보충)와 `emerg_delev_queue`(2레그 감액만 `+1h` 지연)를 분리하고 체결 직전 조건부 재보충(`extra_tu`)을 제거해 재보충 기회를 동일하게 통제; (3) 봉중 `M_high` 청산 타임스탬프를 `end - 1ms`(`HH:59:59.999Z`)로 교정해 청산일과 NAV 손실일 정렬(총 98건 청산 이벤트 전수 일치); (4) `2026-04-04 ~ 2026-10-31`(211일) DeFiLlama 실측 `BUIDL_eth` APY(D+1 지연, 20bp 보수 이중차감 없음) 교차검증에서 프록시와 Full OES 25bp 누적수익 `2.5bp` 차이(`1.459%` vs `1.434%`) 확인; (5) 빈 `loo_df`·`liq_events_df` 스키마 명시 및 `tests/test_crypto_dynamic_collateral.py` 8개 회귀 테스트 포함 전체 **100/100 통과**. `results/benchmarks/manifest.json` 미변경.
+- **2026-12-12 (전면 감사 P0 4건 + P1 핵심 보완 반영)**:
+  - **P0 4건 수정**: (1) `fedwire_horizon_hours(..., mode="next_rebal_open")` 추가($\tau_t = \min\{u \ge 24 : \text{FedwireOpen}(t+u)=1\}$, 금요일 15:00 UTC → 58h, 월요일 공휴일 → 82h, DST 반영) 및 기존 `closed_only`와 병행 비교(`Fedwire_AlphaL 4.12% · 0건` vs `NextOpen24h_AlphaL 3.41% · 1건`); (2) `build_fed_board_open_dates` + `load_strict_causal_dtb3_hourly`로 Fedwire 달력과 분리된 연준 이사회(K.8) 공식 휴무일(`2026-07-03` 등 토요일 공휴일의 금요일 대체휴무 포함) 기준 다음 영업일 `16:15 America/New_York` 공표시각 반영(`available_at <= decision_ts`, `15:00 UTC` 및 연준 휴무일 룩어헤드 제거); (3) 원시 현물·선물 시가(`S_open`, `F_open`) 결측 봉에서 평가 보완과 분리해 `trade=False`, `t` 봉 마감 주문 계획 시 미래 `tradable[t+1]` 비참조 및 체결 봉 `tradable[t]` 검사 분리 + `missing_price_emerg_deferrals` 집계로 마크가격 체결 차단; (4) `notebooks/04_crypto_dynamic_collateral_krestenko.ipynb` 신규 실행 반환 키(`realistic`, `buidl` 등 8개) 정합성 수정.
+  - **P1 핵심 보완**: (1) `release_collateral_to_token_when_wire_closed=True`로 Fedwire 폐장 중 일반 종료 반환 OES 담보의 즉시 현금화 차단; (2) `emergency_taker_fees=(0.0010, 0.0005)` 민감도(`4.12% → 4.09%`, 청산 `0건`) 추가; (3) 최종 온레저 계층 MMR 엔진 `{0, 2, 5, 7.5, 10}%` 버퍼 그리드(`crypto_onledger_buffer_grid.csv`), `PreOES`/`PostOES` 분리 및 `2024-11` 사후 일수익 제외(동일일 패시브 `3.98%`)·`DOGE`·`XRP` 제외(`crypto_onledger_subperiod_and_exclusions.csv`), 완전한 4셀(`USDT`/`대기만`/`증거금만`/`Full OES`) 원금(`margin_accrual_base`) 기준 동일 주문 2×2 담보이자 귀속 + 24/7 무제약 USDT 대조군(`crypto_onledger_collateral_attribution.csv`), 5일+30일 `Paired Block Bootstrap`, `shortfall_hours`·`end_underfunded_hours`·`max_underfunded_pct` 및 경로별 BUIDL 청산 집계 추가; (4) 음수 수탁비 미납 잔여액 `ArithmeticError` 가드 및 독립 시간별 손익 보존식 회귀 테스트 추가; (5) 깨진 앵커 링크 6건(`docs/research_design.md`, `docs/verification_audit_log.md`) 및 문서 오기 교정.
+  - **회귀 테스트**: `tests/test_crypto_dynamic_collateral.py` 13개 포함 전체 **105/105 통과**. `results/benchmarks/manifest.json` 미변경.

@@ -23,6 +23,7 @@ class _Treasury:
         aum_usd=0.0,
         on_ledger_impact_aum=0.0,
         impact_y=0.7,
+        release_collateral_to_token_when_wire_closed=False,
     ):
         self.symbols = np.array(symbols)
         self.equity = np.array([s in equities for s in symbols])
@@ -31,6 +32,7 @@ class _Treasury:
         self.aum_usd = float(aum_usd)
         self.on_ledger_impact_aum = float(on_ledger_impact_aum)
         self.impact_y = float(impact_y)
+        self.release_collateral_to_token_when_wire_closed = bool(release_collateral_to_token_when_wire_closed)
         # Apply OES haircut only to assets eligible for tokenized-treasury margin collateral.
         self.haircut = np.where(self.equity & (not margin_yield_equities), 0.0, float(margin_haircut))
         self.cash, self.token, self.broker = self.buffer, 1.0 - self.buffer, 0.0
@@ -269,6 +271,19 @@ class _Treasury:
                 fee_p = fee_p + abs(dq) * fp * imp_p
         sale = np.where(self.equity[ids] & (dq < 0), -dq * sp - fee_s, 0)
         cost = dq * sp + fee_s + fee_p + gross_posted - (eff + old_lock) + sale
+        # P1-5: When Fedwire is closed and `release_collateral_to_token_when_wire_closed=True`,
+        # OES collateral principal + haircut released by regular crypto exits/reductions returns
+        # to `token` (not spendable free `cash`), preserving exact NAV conservation.
+        if (not wire) and (not terminal) and self.release_collateral_to_token_when_wire_closed:
+            released_oes = np.where(
+                (~self.equity[ids]) & (dq < 0),
+                np.maximum(0.0, self.posted_principal[ids] - gross_posted),
+                0.0,
+            )
+            tok_return = np.minimum(np.maximum(0.0, -cost), released_oes)
+        else:
+            tok_return = np.zeros(len(ids), dtype=float)
+        cash_cost = cost + tok_return
         # Release settled proceeds first. If auction gaps exhaust cash, iteratively
         # drop the worst over-budget order(s) and re-evaluate remaining orders
         # against full remaining funds (symbol-order independent).
@@ -279,20 +294,20 @@ class _Treasury:
             if not batch.any():
                 continue
             if not terminal:
-                credit = -cost[batch & (cost < 0)].sum()
+                credit = -cash_cost[batch & (cash_cost < 0)].sum()
                 affordable = max(0.0, self.liquid(wire) + credit - (risk_floor if increasing else 0.0))
                 while True:
-                    act_pos = accepted & batch & (cost > 0)
-                    if not act_pos.any() or cost[act_pos].sum() <= affordable + 1e-12:
+                    act_pos = accepted & batch & (cash_cost > 0)
+                    if not act_pos.any() or cash_cost[act_pos].sum() <= affordable + 1e-12:
                         break
                     weights = np.where(act_pos, claims[ids], 0.0)
                     if weights.sum() <= 0.0:
                         weights = act_pos.astype(float)
                     envelope = np.where(act_pos, affordable * weights / weights.sum(), np.inf)
-                    over = act_pos & (cost > envelope + 1e-12)
+                    over = act_pos & (cash_cost > envelope + 1e-12)
                     if not over.any():
                         break
-                    ratios = np.where(over, cost / np.maximum(envelope, 1e-18), -1.0)
+                    ratios = np.where(over, cash_cost / np.maximum(envelope, 1e-18), -1.0)
                     max_ratio = float(ratios.max())
                     # Drop all tied worst-ratio orders together to preserve exact symbol-order invariance.
                     accepted[over & (ratios >= max_ratio - 1e-12)] = False
@@ -301,7 +316,10 @@ class _Treasury:
                 for k in use:
                     if sale[k] > 0:
                         self.pending[settle(ids[k])] += sale[k]
-                net_spend = float(cost[use].sum())
+                tok_ret_sum = float(tok_return[use].sum())
+                if tok_ret_sum > 0.0:
+                    self.token += tok_ret_sum
+                net_spend = float(cash_cost[use].sum())
                 if terminal and net_spend > self.liquid(wire):
                     # Terminal close-out valuation: fund residual fees across cash -> token -> broker -> unsettled
                     # so no liquid account goes negative while NAV remains strictly conserved.
@@ -534,6 +552,8 @@ def simulate_common_capital(
     aum_usd: float = 0.0,
     on_ledger_impact_aum: float = 0.0,
     impact_y: float = 0.7,
+    release_collateral_to_token_when_wire_closed: bool = False,
+    emergency_taker_fees: tuple[float, float] | None = None,
 ):
     """Start with NAV=1. Hourly output is end-of-bar, indexed by bar start (UTC).
 
@@ -583,6 +603,7 @@ def simulate_common_capital(
         aum_usd=aum_usd,
         on_ledger_impact_aum=on_ledger_impact_aum,
         impact_y=impact_y,
+        release_collateral_to_token_when_wire_closed=release_collateral_to_token_when_wire_closed,
     )
     eq = state.equity
 
@@ -710,6 +731,7 @@ def simulate_common_capital(
             "liquidations": 0,
             "rejections": 0,
             "margin_shortfall": 0.0,
+            "missing_price_emerg_deferrals": 0,
         }
 
         def settle(i, close_time=end):
@@ -734,6 +756,7 @@ def simulate_common_capital(
         crypto_emerg, emerg_qty, emerg_decision_ts = emerg_delev_queue.popleft()
         crypto_plan[
             failed
+            | (~tradable[t])
             | (state.spot > state.short)
             | ((state.short == 0) & (t < state.next_entry))
             | ((state.short > 0) & (crypto_plan > 0) & (t < state.next_resize))
@@ -769,13 +792,21 @@ def simulate_common_capital(
         topup_breached = emerg_topup_sig & ~eq & tradable[t] & ~failed & (state.short > 0) & (alpha_open < alpha_lower[t])
         if topup_breached.any():
             state.top_up(topup_breached & ~rej_crypto, mo[t], lev[t], wire, t, flow)
+        em_fees = (
+            (np.full(len(symbols), float(emergency_taker_fees[0])), np.full(len(symbols), float(emergency_taker_fees[1])))
+            if emergency_taker_fees is not None
+            else fees
+        )
+        delev_blocked_missing = crypto_emerg & ~eq & ~tradable[t] & ~failed & (state.short > 0) & (alpha_open < alpha_lower[t])
+        if delev_blocked_missing.any() and emergency_deleverage_on:
+            flow["missing_price_emerg_deferrals"] += int(delev_blocked_missing.sum())
         delev_breached = crypto_emerg & ~eq & tradable[t] & ~failed & (state.short > 0) & (alpha_open < alpha_lower[t])
         if delev_breached.any() and emergency_deleverage_on:
             # Strictly isolate 2-leg deleverage lag: never trigger an extra top_up from a lagged deleverage signal.
             state.emergency_deleverage(
                 delev_breached,
                 (spot[t], perp[t], mo[t]),
-                fees,
+                em_fees,
                 lev[t],
                 alpha_lower[t],
                 emerg_qty,
@@ -863,6 +894,12 @@ def simulate_common_capital(
                         state.deposit -= dep_ded
                         state.posted_principal = np.maximum(0.0, state.posted_principal - dep_ded)
                         rem -= take_dep
+                if rem > 1e-15 and state.broker > 0.0:
+                    take_b = min(state.broker, rem)
+                    state.broker -= take_b
+                    rem -= take_b
+                if rem > 1e-11:
+                    raise ArithmeticError(f"Unfunded negative custody fee remainder {rem:.3e} at {now}")
         equity_plan[failed_late | failed_high] = np.nan
 
         # Crypto orders for the next eligible open (bar t+1 or bar t+1+lag) are decided at bar t close (`end`).
@@ -874,7 +911,9 @@ def simulate_common_capital(
                 np.where(eq, mo[t], mark[t]),
             )
             blocked = (state.spot > state.short) | (k < state.next_entry)
-            ctrade = ~eq & tradable[k] & ~blocked
+            # Strictly causal planning at bar `t` close: NEVER peek at future `tradable[k]`
+            # (fill-time tradability is enforced exclusively at bar `t` open before `execute()`).
+            ctrade = ~eq & ~blocked
             sells = ctrade & exits[k] & (state.short > 0)
             buy = (
                 ctrade
@@ -915,7 +954,9 @@ def simulate_common_capital(
                 for i_em in np.flatnonzero(emerg_next):
                     q_c = float(state.short[i_em])
                     eq_p = float(state.deposit[i_em] + q_c * (state.entry[i_em] - pv[t, i_em]))
-                    net_u = sv[t, i_em] * (1.0 - sf[k, i_em]) - pv[t, i_em] * pf[k, i_em]
+                    sf_em = float(emergency_taker_fees[0]) if emergency_taker_fees is not None else float(sf[k, i_em])
+                    pf_em = float(emergency_taker_fees[1]) if emergency_taker_fees is not None else float(pf[k, i_em])
+                    net_u = sv[t, i_em] * (1.0 - sf_em) - pv[t, i_em] * pf_em
                     req_u = max(0.0, mark[t, i_em] / lev[k, i_em] + mark[t, i_em] - pv[t, i_em])
                     den_u = req_u + net_u
                     num_u = eq_p + q_c * net_u
