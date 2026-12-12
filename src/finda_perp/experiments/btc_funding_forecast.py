@@ -21,7 +21,13 @@ MODELS = ("last", "mean_7d", "ar1", "dar1")
 
 def fit_dar1(history: np.ndarray) -> tuple[float, float, float]:
     """No intercept, bp units. Profile Gaussian quasi-likelihood over alpha / omega."""
-    x, y = history[:-1], history[1:]
+    return fit_dar_pairs(history[:-1], history[1:])
+
+
+def fit_dar_pairs(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float]:
+    """Fit explicit adjacent pairs so removing short cycles never connects distant rates."""
+    if len(x) != len(y) or len(x) <= 3 or not (np.isfinite(x).all() and np.isfinite(y).all()):
+        raise ValueError("Insufficient or invalid DAR pairs")
 
     def profile(ratio: float) -> tuple[float, float, float, float]:
         # h = omega * scale. Conditional on the ratio, phi is weighted least squares.

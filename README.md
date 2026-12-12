@@ -1,6 +1,30 @@
 # 크립토 현선물 캐리에서 거래비용과 청산 위험을 줄이는 방법
 
-## 연구 브랜치 · 펀딩과 베이시스를 함께 예측한 24시간 순캐리
+## 연구 브랜치 · 정산 사이에 매시간 진입 기회를 찾으면
+
+**본표본에서 정산 1시간 전만 보면 놓친 진입이 있었다.** 통상 8시간 주기 중 1~7시간이 지날 때마다 다음 펀딩을 다시 예측했다. 1회 펀딩으로 왕복비용을 충당하는 규칙은 BTC 한 건, 펀딩의 지속성과 현선물 가격 차이 변화까지 반영한 규칙은 6건에 진입했다. 통합 규칙의 연복리는 3.86%로 국채토큰 단순 보유 3.99%에 못 미쳤다. 6건의 진입일은 세 날짜에 몰렸다.
+
+| 진입 판단 방식 | 본표본 진입 | 위기장 진입 | 본표본 연복리 | 위기장 연복리 |
+|---|---:|---:|---:|---:|
+| 국채토큰 단순 보유 | 해당 없음 | 해당 없음 | 3.99% | 2.61% |
+| 매시간 갱신 · 다음 1회 펀딩 | 1회 | 10회 | 3.57% | 3.74% |
+| 매시간 갱신 · 1~3회 펀딩과 가격 수렴 | 6회 | 83회 | 3.86% | 5.36% |
+
+정산 1시간 전은 체결용 시간봉 중 정산에 가장 가까운 비교 시점이다. 이때만 판단한 대조군은 본표본에 진입하지 않았다. 통합 규칙의 8·16·24시간은 매시간 다시 평가하는 계획 기간이다. 본표본의 실제 모의 보유기간 중앙값은 13.44일이었다. 6건 모두 최초 24시간의 단위 수량 펀딩과 가격 수렴 합계가 진입 당시 추정 왕복비용과 포기 이자의 합에 못 미쳤다.
+
+세 방식 모두 시간별 위험 한도, 현금 목표 5%, 비상감액, 송금 제약을 적용했다. 직전 봉 마감 1ms 뒤 다음 시가에 체결한다고 가정했다. 2026년 11월에는 모두 신규 진입이 없었다. 이전에 열람한 표본을 다시 사용했다. 본표본 통합 규칙은 직전 펀딩률을 쓴 대조군에도 소폭 뒤졌고 단순 보유 대비 연복리 차이의 95% 구간은 0을 포함했다. 후속 검증 기준을 통과하지 못했다.
+
+[시간별 사례와 네 연구의 적용 범위](docs/executive_summary.md#settlement-watch) · [실행 전 고정한 규칙 §19](https://github.com/rhwhdgks/alpha-final/blob/7e1eaf0b087ee7a526ab25ada8fd80777ed6ab68/docs/verification_audit_log.md) · [매매 규칙](src/finda_perp/strategies/settlement_carry.py) · [월별 추정](src/finda_perp/experiments/settlement_calibration.py) · [검증 테스트](tests/test_settlement_carry.py)
+
+기존 현물·선물 시간봉과 원시 정산 자료를 준비하고 [실행 모듈](src/finda_perp/experiments/crypto_settlement_carry.py)을 아래와 같이 실행한다. 최초 실행 시 공개 프리미엄 지수 1분봉과 11월 자료를 확인한다. 결과는 각각 `results/runs/crypto_settlement_joint/`, `crypto_settlement_watch/`, `crypto_settlement_carry/`에 기록한다.
+
+```bash
+python -m finda_perp.experiments.crypto_settlement_carry --mode joint
+python -m finda_perp.experiments.crypto_settlement_carry --mode watch
+python -m finda_perp.experiments.crypto_settlement_carry --mode fixed
+```
+
+## 선행 실험 · 펀딩과 베이시스를 함께 예측한 24시간 순캐리
 
 **본표본에서 새 신호의 연복리는 3.81%로 국채토큰 단순 보유 3.99%에 못 미쳤다.** 본표본 6건 모두 2024년에 진입했고, 2025년부터 2026년 11월까지 신규 진입이 없었다. 본표본 무이자 주문을 고정해 계산한 추가 순이자 중 납입 증거금의 몫은 0.7%였다. [첫 실행 전 고정한 검증 기준](https://github.com/rhwhdgks/alpha-final/blob/5e58f5e5ef84e18f24571bd5fb8aa4a421dd59ff/docs/verification_audit_log.md#15-2026-12-12-연구-브랜치의-24시간-순캐리-실험-설계)을 통과하지 못해 기존 OU를 유지했다. 임계값을 조정하거나 다른 창을 골라 다시 평가하지 않았다.
 
