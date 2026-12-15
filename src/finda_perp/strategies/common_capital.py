@@ -851,12 +851,14 @@ def simulate_common_capital(
         equity_floor = buffer * state.nav(prices[0], prices[1])
 
         failed_late = book_events(t, True, now, close, flow)
-        flow["idle_accrual_base"] = state.token
-        flow["idle_yield"] = state.token * rates[t]
-        state.token += flow["idle_yield"]
         failed_high = state.liquidate(
             mh[t], mmr[t], t, end - datetime.timedelta(milliseconds=1), close, True, flow
         )
+        # Snapshot both idle token (including any haircut reserve returned on intrabar liquidation)
+        # and surviving posted principal consistently at end-of-hour before crediting yield/custody.
+        flow["idle_accrual_base"] = state.token
+        flow["idle_yield"] = state.token * rates[t]
+        state.token += flow["idle_yield"]
         flow["margin_accrual_base"] = state.posted_principal.sum()
         flow["equity_margin_accrual_base"] = state.posted_principal[eq].sum()
         if margin_yield_on:

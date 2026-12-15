@@ -47,15 +47,15 @@ def holding_periods(orders):
     return pd.DataFrame(rows, columns=["symbol", "opened", "closed", "reason", "hours"])
 
 
-def replay(panels, token, wire, oes=True, fee_tier="low"):
+def replay(panels, token, wire, oes=True, fee_tier="low", *, haircut=0.02, custody_h=CUSTODY_H):
     market = panels
     if fee_tier != "low":
         sf, pf = FEE_TIERS[fee_tier]
         market = {s: p.assign(spot_fee=sf, perp_fee=pf) for s, p in panels.items()}
     book, orders = simulate_common_capital(
         market, set(), token if oes else token * 0, wire, buffer=0.05, cap=0.25,
-        margin_haircut=0.02 if oes else 0, margin_yield_on=oes,
-        custody_fee_hourly=CUSTODY_H if oes else 0, rebalance_deadband=0.20,
+        margin_haircut=haircut if oes else 0, margin_yield_on=oes,
+        custody_fee_hourly=custody_h if oes else 0, rebalance_deadband=0.20,
         emergency_deleverage_on=True, mmr_brackets=BINANCE_MMR_BRACKETS,
         aum_usd=1e7, on_ledger_impact_aum=1e7, impact_y=0.7,
         release_collateral_to_token_when_wire_closed=oes,

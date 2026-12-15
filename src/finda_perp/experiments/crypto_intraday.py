@@ -115,7 +115,8 @@ def scan_month(bars, premium, events, hourly, token, wire, feasible, fits, stop)
     allowed = wire.loc[hours].to_numpy() & feasible.loc[hours].to_numpy()
     if not np.isfinite(cost[valid]).all() or (cost[valid] <= 0).any():
         raise ValueError("Invalid one-way cost")
-    return plans.assign(decision_spot=p.decision_spot, decision_perp=p.decision_perp, allowed=allowed,
+    return plans.assign(decision_spot=p.decision_spot, decision_perp=p.decision_perp,
+                        decision_mark=p.decision_mark, allowed=allowed,
                         single_hit=allowed & g.gt(2*cost), joint_hit=allowed & plans.enter_raw)
 
 
@@ -139,18 +140,26 @@ def count_opportunities(sym, frame, events):
         if strategy == "single":
             selected["g"] = selected.one_payment_g
             selected["horizon"] = 8
-        signal = selected[["decision_ts", "target", "decision_spot", "decision_perp", "horizon", "rate",
-                           "g", "one_way"]].copy()
+        signal = selected[["decision_ts", "target", "decision_spot", "decision_perp", "decision_mark",
+                           "horizon", "rate", "g", "one_way"]].copy()
         signal["qty"] = 2e6 / signal.decision_perp
         # Outcomes of a fixed unit kept throughout the proposed horizon, for
         # diagnosis only. Do not feed a realized rate back into the rules.
         actual = events.set_index("bar_time").fundingRate
+        rate_delta = pd.Series(0., index=signal.index)
         for step in range(3):
             eligible = signal.horizon.ge(8*(step+1))
             slot = signal.target + 8*step*HOUR
             observed = actual.reindex(slot).to_numpy()
             signal[f"expected_{step+1}"] = (selected.rate * selected.phi.pow(step)).where(eligible)
             signal[f"observed_{step+1}"] = np.where(eligible, observed, np.nan)
+            # Missing scheduled rates invalidate the diagnostic, even if earlier legs are known.
+            rate_delta += (observed - signal[f"expected_{step+1}"]).where(eligible, 0.)
+        # Change only the rates. Freeze the original plan, basis forecast, prices and costs.
+        # This is a counterfactual screen margin per spot dollar, never a realized return.
+        signal["observed_rate_only_gap"] = (
+            signal.g - 2 * signal.one_way + rate_delta * signal.decision_mark / signal.decision_spot
+        )
         first.append(signal.assign(symbol=sym, strategy=strategy).rename_axis("boundary").reset_index())
     return result, first
 

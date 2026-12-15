@@ -157,6 +157,26 @@ def test_three_payment_diagnostics_are_post_selection_and_do_not_change_orders()
     assert joint.expected_3.item() == pytest.approx(.0015 * .9**2)
 
 
+@pytest.mark.parametrize("hours,rate_sum", [(16, .001), (24, .005)])
+def test_rate_only_gap_keeps_plan_and_costs_and_requires_all_due_rates(hours, rate_sum):
+    data = panel()
+    data["bars"]["decision_mark"] = 101.
+    data["stop"] = START + timedelta(hours=hours+4)
+    data["fits"][f"intercept_{hours}"] = .0003
+    data["events"].loc[1:, "fundingRate"] = [-.001, .002, .004]
+    raw = scan_month(**data)
+    _, (single, joint) = count_opportunities("BTC", raw, data["events"])
+    row = raw.iloc[0]
+    assert joint.horizon.item() == hours
+    assert single.observed_rate_only_gap.item() == pytest.approx(
+        -.001 * 1.01 - row.one_payment_opportunity - 2 * row.one_way)
+    assert joint.observed_rate_only_gap.item() == pytest.approx(
+        rate_sum * 1.01 + .0003 - row[f"opportunity_{hours}h"] - 2 * row.one_way)
+    _, (short, long) = count_opportunities("BTC", raw, data["events"].iloc[:hours // 8])
+    assert short.observed_rate_only_gap.item() == single.observed_rate_only_gap.item()
+    assert pd.isna(long.observed_rate_only_gap.item())
+
+
 def test_book_probe_is_separate_from_historical_order_time():
     from finda_perp.experiments.intraday_liquidity import book_checks
 

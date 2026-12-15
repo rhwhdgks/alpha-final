@@ -514,8 +514,8 @@ def prepare_crypto_context(
     decision_15 = clock[is_15_clk]
     # Evaluate strictly causally at clock[0] and every 15:00 UTC bar (zero .bfill() anywhere)
     eval_ts = pd.DatetimeIndex([clock[0]]).union(decision_15)
-    ou_cache: dict[int, float] = {}
-    kappa_eval_vals = np.full(len(eval_ts), np.nan, dtype=float)
+    ou_cache: dict[int, tuple[float, float, float]] = {}
+    ou_estimates = np.empty((len(eval_ts), 3))
     for idx_d, dt_ts in enumerate(eval_ts):
         decision_ts = dt_ts - pd.Timedelta(milliseconds=1)
         sub_p = pairs_df.loc[pairs_df["avail_ts"] <= decision_ts]
@@ -523,10 +523,10 @@ def prepare_crypto_context(
         if n_p < 30:
             raise RuntimeError(f"Insufficient pre-sample non-overlapping 7d OU pairs ({n_p} < 30) at {dt_ts}")
         if n_p not in ou_cache:
-            k_hat, _, _ = fit_pooled_ou_5session(sub_p, zero_mean=False)
-            ou_cache[n_p] = float(k_hat)
-        kappa_eval_vals[idx_d] = ou_cache[n_p]
-    kappa_hourly = pd.Series(kappa_eval_vals, index=eval_ts, dtype=float).reindex(clock).ffill()
+            ou_cache[n_p] = fit_pooled_ou_5session(sub_p, zero_mean=False)
+        ou_estimates[idx_d] = ou_cache[n_p]
+    ou_fits = pd.DataFrame(ou_estimates, index=eval_ts, columns=["kappa", "sigma", "mu"])
+    kappa_hourly = ou_fits.kappa.reindex(clock).ffill()
     q_ref_usd = 10e6 / float(len(SYMBOLS))
     is_15_s = pd.Series(is_15_clk, index=clock, dtype=bool)
     for sym in SYMBOLS:
@@ -569,6 +569,9 @@ def prepare_crypto_context(
         "raw_tradable_map": raw_tradable_map,
         "he_signals": he_signals,
         "ou_signals": ou_signals,
+        "ou_fits": ou_fits,
+        "ou_pairs": pairs_df,
+        "excess_funding": ex_fr_map,
         "funding_events_map": funding_events_map,
     }
 
