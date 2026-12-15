@@ -107,3 +107,11 @@ python -m finda_perp.experiments.intraday_depth
 - **입력 자료**: [바이낸스 비전](https://data.binance.vision/) 월별 `BTCUSDT` 1분 `klines`·`markPriceKlines`(`data/raw/carry_intraday/`), `data/raw/crypto_arb/BTCUSDT_funding_raw.csv`, `results/runs/crypto_token_carry/period.csv`(현금 목표 `buffer_pct=5.0`, 초기자본 `initial_nav_usd=10,000,000`, `USYC` 464일 `25bp` 수탁비·`2%` 헤어컷 행), [연준 FOMC 일정](https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm).
 - **시각 계약**: 뉴욕 시각(`America/New_York`, DST 자동 반영) 기준 전날 `13:43` 시작 분봉 종가로 수량(0.001 BTC 내림)을 확정하고 `13:45` 주문 확정, `13:50~13:54` 5분간 동일 방향 시장가 VWAP으로 진입·청산한다. 두 구간 사이 정확히 3회의 원시 펀딩 정산이 포함돼야 하며 결측·불가능 거래량(`taker_buy > total`)이 하나라도 있으면 중단한다.
 - **출력**: `results/runs/fomc_event/`에 `events.csv`(22회 행사·전주 대조군), `summary.csv`(`net`/`stressed` 시나리오 집계 및 `stressed` 기준 `advance` 판정), `sources.csv`(단일 바이트 읽기 SHA-256 해시)를 저장한다. 원자료와 결과는 Git에서 제외한다.
+
+<a id="carry-theory-and-rv"></a>
+
+### 펀딩 이론 완결 · 파생 상대가치 · OI 이벤트 (`carry_theory_audit.py`, `perp_dated_rv.py`, `oi_dislocation.py`)
+
+- **트랙 A (`carry_theory_audit.py`)**: 기존 `data/raw/crypto_arb/` 5종 원시 펀딩·시간봉 패널과 `fred_dtb3.csv`만 사용하며, `results/runs/carry_theory_audit/`에 `breakeven_hurdles.csv`, `timing_decomposition.csv`, `equal_exposure_controls.csv`, `ar1_bellman_performance.csv`, `ar1_bellman_diagnostics.csv`, `inference_suite.csv`, `hansen_spa.csv`, `nav.csv`를 생성한다.
+- **트랙 B1 (`perp_dated_rv.py`)**: 바이낸스 비전 월별 `futures/um/monthly/klines/{BTC,ETH}USDT_{210625..260925}/1h/` 아카이브(`data/raw/perp_dated_rv/`)와 로컬 무기한 패널·원시 펀딩을 결합해 `results/runs/perp_dated_rv/`에 `rv_trades.csv`, `rv_summary.csv`, `calendar_trades.csv`, `calendar_summary.csv`, `sources.csv`를 저장한다.
+- **트랙 B2 (`oi_dislocation.py`)**: 바이낸스 비전 일별 `futures/um/daily/metrics/{BTC,ETH}USDT/` 5분 OI 아카이브(`data/raw/oi_dislocation/`, 2023.10~2026.10)와 단일 활성 분기물·현물·무기한 시간봉을 결합해 `results/runs/oi_dislocation/`에 `events.csv`, `summary.csv`, `sources.csv`를 저장한다. 원자료와 결과는 Git에서 제외한다.
