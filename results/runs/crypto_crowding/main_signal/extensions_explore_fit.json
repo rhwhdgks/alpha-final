@@ -1,0 +1,28 @@
+{
+  "decided_at_utc": "2026-12-20T06:41:53.774228+00:00",
+  "ridge": {
+    "inputs": [
+      "acct_ratio",
+      "taker_imb_24h",
+      "taker_imb_72h",
+      "oi_growth"
+    ],
+    "lambda": 10000.0,
+    "beta": [
+      5.438429013450047e-05,
+      0.0029323013380090843,
+      0.0035499128595658127,
+      -0.0032651649554222752
+    ],
+    "train_days": [
+      "2022-01-01",
+      "2024-03-24"
+    ],
+    "n_rows": 77521
+  },
+  "overlay": {
+    "selected": "market_premium",
+    "rule": "직전 180일 90% 분위 초과 시 배율 0.5",
+    "explore_rejected": false
+  }
+}

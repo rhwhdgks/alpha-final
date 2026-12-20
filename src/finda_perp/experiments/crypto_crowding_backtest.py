@@ -41,7 +41,7 @@ def build_panels(feat: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> 
 
     pan = {c: wide(c) for c in [
         "n_bars_24h", "sigma_24h", "premium_72h", "n_premium_72h", "oi_now", "oi_3d", "acct_72h", "n_acct_72h",
-        "vwap_exec", "qv_exec", "fund_factor", "close_T", "qv_30d", "funding_7d",
+        "vwap_exec", "qv_exec", "fund_factor", "close_T", "qv_30d", "funding_7d", "taker_imb_24h", "taker_imb_72h",
     ]}
     # 폐지·중단 후에는 마지막 가격·거래대금을 이어 쓴다(보유분 정리용). 상장 전은 NaN 그대로.
     pan["vwap_exec"] = f.pivot(index="T", columns="symbol", values="vwap_exec").reindex(
