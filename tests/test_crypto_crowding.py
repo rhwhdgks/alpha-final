@@ -9,7 +9,7 @@ from finda_perp.experiments.crypto_crowding_backtest import daily_portfolios, si
 from finda_perp.experiments.crypto_crowding_features import daily_from_hourly
 
 DECISION_COLS = ["n_bars_24h", "sigma_24h", "premium_72h", "n_premium_72h", "oi_now", "oi_3d",
-                 "acct_72h", "n_acct_72h", "close_T", "qv_30d", "funding_7d"]
+                 "acct_72h", "n_acct_72h", "close_T", "qv_30d", "funding_7d", "taker_imb_24h", "taker_imb_72h"]
 
 
 def _synthetic(seed=0, days=12):
@@ -36,7 +36,8 @@ def test_decision_values_do_not_use_future_data():
     a = daily_from_hourly(px, prem, mark, met, fund)
     # T0 이후 봉(T0에 시작하는 체결 봉 포함), metrics는 T0-1h 묶음부터, 펀딩은 T0 초과 정산을 바꾼다.
     px2, prem2, mark2, met2, fund2 = (x.copy() for x in (px, prem, mark, met, fund))
-    px2.loc[px2.index >= T0, ["close", "quote_volume"]] *= 3.0
+    px2.loc[px2.index >= T0, ["close", "quote_volume", "taker_buy_quote_volume"]] *= 3.0
+    px2.loc[px2.index >= T0, "taker_buy_quote_volume"] *= 0.1
     prem2[prem2.index >= T0] += 0.01
     met2.loc[met2.index >= T0 - pd.Timedelta(hours=1)] *= 5.0
     fund2.loc[fund2["calc_time"] > T0, "last_funding_rate"] += 0.01

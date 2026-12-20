@@ -8,6 +8,7 @@
     oi_now, oi_3d    metrics 1시간 묶음 중 T-2h 묶음(22:00~22:59)과 T-3일-2h 묶음의 마지막 OI(계약 수량)
     acct_72h         T-2h 묶음까지 72개 묶음의 ln(전체 계정 롱숏 비율) 평균, n_acct_72h 는 개수
     close_T          T에 끝나는 1시간봉(23:00~24:00) 종가 — 해석용 단순 팩터(모멘텀·반전)에만 사용
+    taker_imb_24h/72h  [T-24h,T)·[T-72h,T) 테이커 매수 불균형 (2 x 테이커 매수 거래대금 - 거래대금) / 거래대금
     qv_30d           [T-30일, T) 거래대금 합 — 해석용 규모 팩터
     funding_7d       (T-7일, T] 정산 펀딩비 합 — 해석용 캐리 팩터
 - 체결과 손익에 쓰는 값(T 이후 자료, 신호에는 쓰지 않음):
@@ -95,6 +96,13 @@ def daily_from_hourly(px: pd.DataFrame, prem: pd.Series, mark: pd.Series, met: p
     out["premium_72h"] = roll_prem.reindex(prev).to_numpy()
     out["n_premium_72h"] = roll_prem_n.reindex(prev).to_numpy()
     out["close_T"] = close.reindex(prev).to_numpy()  # T에 끝나는 봉의 종가
+    # 테이커 매수 불균형 = (2 x 테이커 매수 거래대금 - 전체 거래대금) / 전체 거래대금, 직전 24·72시간
+    tb = px["taker_buy_quote_volume"].reindex(idx).fillna(0.0)
+    q0 = qv.fillna(0.0)
+    for hrs in (24, 72):
+        num = (2.0 * tb - q0).rolling(hrs, min_periods=1).sum()
+        den = q0.rolling(hrs, min_periods=1).sum()
+        out[f"taker_imb_{hrs}h"] = (num / den.where(den > 0)).reindex(prev).to_numpy()
     out["qv_30d"] = roll_qv30.reindex(prev).to_numpy()
 
     # 체결 봉 [T, T+1h)
