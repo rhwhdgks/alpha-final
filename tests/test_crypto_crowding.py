@@ -172,3 +172,31 @@ def test_bootstrap_helpers_behave_as_expected():
     noise = rng.normal(-0.0005, 0.01, (n, 6))
     assert hansen_spa_pvalue(noise, reps=1000) > 0.2
     assert hansen_spa_pvalue(np.column_stack([noise, good]), reps=1000) < 0.05
+
+
+def test_capped_simulation_matches_uncapped_and_limits_trades():
+    from finda_perp.experiments.crypto_crowding_capacity import simulate_capped
+    rng = np.random.default_rng(3)
+    days = pd.date_range("2024-01-01", periods=20, freq="D", tz="UTC")
+    allp = days.union([days[-1] + pd.Timedelta(days=1)])
+    cols = ["A", "B", "C"]
+    pan = {
+        "vwap_exec": pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0, 0.03, (len(allp), 3)), axis=0)), index=allp, columns=cols),
+        "sigma_24h": pd.DataFrame(0.01, index=days, columns=cols),
+        "qv_exec": pd.DataFrame([[1e8, 2e5, 1e6]] * len(days), index=days, columns=cols),
+        "qv_30d": pd.DataFrame(7.2e10, index=days, columns=cols),
+        "fund_factor": pd.DataFrame(rng.normal(0, 0.001, (len(days), 3)), index=days, columns=cols),
+        "tradable": pd.DataFrame(True, index=days, columns=cols),
+    }
+    w = pd.DataFrame(rng.choice([-0.3, 0.0, 0.3], (len(days), 3)), index=days, columns=cols)
+    base = simulate(w, pan, fee_side=0.0002, aum=1e7)
+    same = simulate_capped(w, pan, fee_side=0.0002, aum=1e7, cap=None)
+    pd.testing.assert_series_equal(base["net"], same["net"])
+    capped = simulate_capped(w, pan, fee_side=0.0002, aum=1e7, cap=0.10)
+    assert (capped["part_max"].dropna() <= 0.10 + 1e-12).all()  # 하루 주문이 1시간 거래대금의 10%를 넘지 않는다
+    assert capped["turnover"].sum() < capped["wanted"].sum()
+    # 거래할 수 없는 날에는 제한 없이 모두 정리
+    pan["tradable"].iloc[5:, 1] = False
+    w2 = w.copy(); w2.iloc[5:, 1] = 0.0
+    c2 = simulate_capped(w2, pan, fee_side=0.0002, aum=1e7, cap=0.10)
+    assert c2["n_long"].iloc[6:].le(2).all() and c2["n_short"].iloc[6:].le(2).all()
