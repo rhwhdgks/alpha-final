@@ -151,3 +151,24 @@ def test_ledger_liquidates_when_short_squeeze_exceeds_collateral():
     # 급등이 작으면 청산되지 않는다
     led2 = run_ledger(w, _ledger_pan(days, hi_mult=1.05, sym="BTCUSDT"), rates=rates, aum=1e7)
     assert not led2["liquidated"].any()
+
+
+def test_bootstrap_helpers_behave_as_expected():
+    from finda_perp.experiments.crypto_crowding_confirm import (circular_block_indices, es_gain_lower_bound,
+                                                                hansen_spa_pvalue, mean_lower_bound)
+    rng = np.random.default_rng(1)
+    idx = circular_block_indices(10, 4, 3, rng)
+    assert idx.shape == (3, 10)
+    assert set(np.diff(idx[:, :4], axis=1).ravel() % 10) == {1}  # 블록 안은 연속(끝에서 처음으로 이어짐)
+    n = 800
+    good = rng.normal(0.002, 0.01, n)   # 평균이 분명히 양수
+    zero = rng.normal(0.0, 0.01, n) - 0.0005
+    assert mean_lower_bound(good, 5, reps=2000) > 0
+    assert mean_lower_bound(zero, 5, reps=2000) < 0
+    pt, lb = es_gain_lower_bound(zero, zero, 5, reps=500)
+    assert pt == 0.0 and lb == pytest.approx(0.0)
+    pt, lb = es_gain_lower_bound(zero, 0.5 * zero, 5, reps=500)  # 노출을 절반으로 줄이면 꼬리 손실도 절반
+    assert pt > 0 and lb > 0
+    noise = rng.normal(-0.0005, 0.01, (n, 6))
+    assert hansen_spa_pvalue(noise, reps=1000) > 0.2
+    assert hansen_spa_pvalue(np.column_stack([noise, good]), reps=1000) < 0.05
