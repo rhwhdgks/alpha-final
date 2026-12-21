@@ -42,6 +42,7 @@ def build_panels(feat: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> 
     pan = {c: wide(c) for c in [
         "n_bars_24h", "sigma_24h", "premium_72h", "n_premium_72h", "oi_now", "oi_3d", "acct_72h", "n_acct_72h",
         "vwap_exec", "qv_exec", "fund_factor", "close_T", "qv_30d", "funding_7d", "taker_imb_24h", "taker_imb_72h",
+        "mark_hi_25h", "mark_lo_25h",
     ]}
     # 폐지·중단 후에는 마지막 가격·거래대금을 이어 쓴다(보유분 정리용). 상장 전은 NaN 그대로.
     pan["vwap_exec"] = f.pivot(index="T", columns="symbol", values="vwap_exec").reindex(
@@ -104,54 +105,57 @@ def target_weights(p: pd.DataFrame, holding_days: int, tradable: pd.DataFrame) -
 
 # ---------------------------------------------------------------- 손익
 
-def simulate(w: pd.DataFrame, pan: dict[str, pd.DataFrame], fee_side: float, aum: float = P.AUM_USD) -> pd.DataFrame:
-    """목표 비중 w(날짜 x 코인)로 하루 손익을 계산한다. w의 마지막 날 다음 날 가격이 pan에 있어야 한다."""
-    days = w.index
-    cols = w.columns
+def strategy_arrays(w: pd.DataFrame, pan: dict[str, pd.DataFrame]) -> dict[str, np.ndarray]:
+    """손익 계산에 쓰는 날짜 x 코인 배열: 다음 체결가까지 수익률 R, 변동성 S, 체결 봉 거래대금 Q, 펀딩 F."""
+    days, cols = w.index, w.columns
     px = pan["vwap_exec"].reindex(index=pan["vwap_exec"].index, columns=cols)
-    nxt = px.shift(-1).reindex(days)
-    cur = px.reindex(days)
-    r = (nxt / cur - 1.0).fillna(0.0)
+    r = (px.shift(-1).reindex(days) / px.reindex(days) - 1.0).fillna(0.0)
     sigma = pan["sigma_24h"].reindex(index=days, columns=cols).fillna(P.SIGMA_FALLBACK)
     qv = pan["qv_exec"].reindex(index=days, columns=cols)
     qv = qv.where(qv > 0).fillna(pan["qv_30d"].reindex(index=days, columns=cols) / (24 * 30))
     ff = pan["fund_factor"].reindex(index=days, columns=cols).fillna(0.0)
+    return {"W": w.to_numpy(), "R": r.to_numpy(), "S": sigma.to_numpy(), "Q": qv.to_numpy(), "F": ff.to_numpy()}
 
-    W = w.to_numpy()
-    R = r.to_numpy()
-    S = sigma.to_numpy()
-    Q = qv.to_numpy()
-    F = ff.to_numpy()
-    n = len(days)
+
+def drifted(w_prev: np.ndarray, r_prev: np.ndarray) -> np.ndarray:
+    """보유 중 가격 변화로 바뀐 비중."""
+    return w_prev * (1.0 + r_prev) / (1.0 + float(np.dot(w_prev, r_prev)))
+
+
+def day_step(w_pre: np.ndarray, wi: np.ndarray, Ri: np.ndarray, Si: np.ndarray, Qi: np.ndarray, Fi: np.ndarray,
+             nav: float, fee_side: float) -> dict:
+    """하루 손익 구성(순자산 대비 비율). 비용은 체결 금액 = |목표 비중 - 바뀐 비중| x nav 로 계산한다."""
+    trade = np.abs(wi - w_pre)
+    trade_usd = trade * nav
+    with np.errstate(divide="ignore", invalid="ignore"):
+        part = np.where(trade_usd > 0, trade_usd / Qi, 0.0)
+    part = np.where(np.isfinite(part), part, 0.0)
+    fee = float(trade.sum() * fee_side)
+    impact = float(np.sum(trade * P.IMPACT_HALF * P.IMPACT_Y * Si * np.sqrt(part)))
+    price = float(np.dot(wi, Ri))
+    funding = float(-np.dot(wi, Fi))
+    traded_mask = trade_usd > 1.0
+    return {
+        "net": price + funding - fee - impact, "price": price, "funding": funding, "fee": fee, "impact": impact,
+        "turnover": float(trade.sum()), "gross": float(np.abs(wi).sum()),
+        "n_long": int((wi > 0).sum()), "n_short": int((wi < 0).sum()),
+        "part_median": float(np.median(part[traded_mask])) if traded_mask.any() else np.nan,
+        "part_max": float(np.max(part[traded_mask])) if traded_mask.any() else np.nan,
+    }
+
+
+def simulate(w: pd.DataFrame, pan: dict[str, pd.DataFrame], fee_side: float, aum: float = P.AUM_USD) -> pd.DataFrame:
+    """목표 비중 w(날짜 x 코인)로 하루 손익을 계산한다. w의 마지막 날 다음 날 가격이 pan에 있어야 한다."""
+    a = strategy_arrays(w, pan)
     rows = []
     nav = aum
-    w_prev = np.zeros(len(cols))
-    r_prev = np.zeros(len(cols))
-    for i in range(n):
-        gross_prev = float(np.dot(w_prev, r_prev))
-        w_pre = w_prev * (1.0 + r_prev) / (1.0 + gross_prev)  # 보유 중 가격 변화로 바뀐 비중
-        wi = W[i]
-        trade = np.abs(wi - w_pre)
-        trade_usd = trade * nav
-        with np.errstate(divide="ignore", invalid="ignore"):
-            part = np.where(trade_usd > 0, trade_usd / Q[i], 0.0)
-        part = np.where(np.isfinite(part), part, 0.0)
-        fee = float(trade.sum() * fee_side)
-        impact = float(np.sum(trade * P.IMPACT_HALF * P.IMPACT_Y * S[i] * np.sqrt(part)))
-        price = float(np.dot(wi, R[i]))
-        funding = float(-np.dot(wi, F[i]))
-        net = price + funding - fee - impact
-        traded_mask = trade_usd > 1.0
-        rows.append({
-            "T": days[i], "net": net, "price": price, "funding": funding, "fee": fee, "impact": impact,
-            "turnover": float(trade.sum()), "gross": float(np.abs(wi).sum()),
-            "n_long": int((wi > 0).sum()), "n_short": int((wi < 0).sum()),
-            "part_median": float(np.median(part[traded_mask])) if traded_mask.any() else np.nan,
-            "part_max": float(np.max(part[traded_mask])) if traded_mask.any() else np.nan,
-            "nav_start": nav,
-        })
-        nav *= 1.0 + net
-        w_prev, r_prev = wi, R[i]
+    w_prev = np.zeros(w.shape[1])
+    r_prev = np.zeros(w.shape[1])
+    for i, t in enumerate(w.index):
+        d = day_step(drifted(w_prev, r_prev), a["W"][i], a["R"][i], a["S"][i], a["Q"][i], a["F"][i], nav, fee_side)
+        rows.append({"T": t, **d, "nav_start": nav})
+        nav *= 1.0 + d["net"]
+        w_prev, r_prev = a["W"][i], a["R"][i]
     return pd.DataFrame(rows).set_index("T")
 
 

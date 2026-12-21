@@ -17,11 +17,12 @@ def _synthetic(seed=0, days=12):
     idx = pd.date_range("2024-01-01", periods=24 * days, freq="h", tz="UTC")
     close = 100 * np.exp(np.cumsum(rng.normal(0, 0.01, len(idx))))
     vol = rng.uniform(1e4, 2e4, len(idx))
-    px = pd.DataFrame({"close": close, "volume": vol,
+    px = pd.DataFrame({"high": close * 1.002, "low": close * 0.998, "close": close, "volume": vol,
                        "quote_volume": close * vol * (1 + rng.normal(0, 1e-3, len(idx))),
                        "taker_buy_quote_volume": close * vol * 0.5}, index=idx)
     prem = pd.Series(rng.normal(0, 1e-4, len(idx)), index=idx, name="premium")
-    mark = pd.Series(close * (1 + rng.normal(0, 1e-4, len(idx))), index=idx, name="mark")
+    mk = close * (1 + rng.normal(0, 1e-4, len(idx)))
+    mark = pd.DataFrame({"high": mk * 1.001, "low": mk * 0.999, "close": mk}, index=idx)
     met = pd.DataFrame({"sum_open_interest": rng.uniform(1e5, 2e5, len(idx)),
                         "count_long_short_ratio": rng.uniform(0.8, 2.5, len(idx))}, index=idx)
     st = pd.date_range("2024-01-01 08:00", periods=3 * days, freq="8h", tz="UTC")
@@ -109,3 +110,44 @@ def test_simulate_price_funding_fee_impact():
     gross = 0.05
     w_pre = 0.5 * 1.1 / (1 + gross)
     assert res.iloc[1]["turnover"] == pytest.approx(abs(0.5 - w_pre))
+
+
+# ---------------------------------------------------------------- 원장
+
+def _ledger_pan(days, hi_mult=1.01, lo_mult=0.99, sym="A"):
+    one = lambda v: pd.DataFrame({sym: v}, index=days)
+    n = len(days)
+    return {
+        "vwap_exec": pd.DataFrame({sym: 100.0}, index=days.union([days[-1] + pd.Timedelta(days=1)])),
+        "sigma_24h": one([0.01] * n), "qv_exec": one([1e9] * n), "qv_30d": one([7.2e11] * n),
+        "fund_factor": one([0.0] * n), "mark_hi_25h": one([100.0 * hi_mult] * n), "mark_lo_25h": one([100.0 * lo_mult] * n),
+    }
+
+
+def test_ledger_without_positions_is_tokens_plus_idle_cash():
+    from finda_perp.experiments.crypto_crowding_ledger import run_ledger
+    days = pd.date_range("2024-01-01", periods=30, freq="D", tz="UTC")
+    rates = pd.Series(0.0001, index=days)
+    w = pd.DataFrame({"A": 0.0}, index=days)
+    led = run_ledger(w, _ledger_pan(days), rates=rates, aum=1e7)
+    # 순자산이 늘면 현금 목표(5%)도 커져 토큰 일부를 현금으로 바꾼다(이동 중 무이자). 차이는 아주 작아야 한다.
+    expected = 0.95e7 * (1.0001 ** 30) + 0.05e7
+    assert led["nav_end"].iloc[-1] == pytest.approx(expected, rel=1e-6)
+    assert led["nav_end"].iloc[-1] <= expected
+    assert led["custody"].sum() == 0.0 and not led["liquidated"].any()
+
+
+def test_ledger_liquidates_when_short_squeeze_exceeds_collateral():
+    from finda_perp.experiments.crypto_crowding_ledger import Brackets, run_ledger, HAIRCUT, LIQ_SLIP
+    days = pd.date_range("2024-01-01", periods=2, freq="D", tz="UTC")
+    rates = pd.Series(0.0, index=days)
+    w = pd.DataFrame({"BTCUSDT": [-0.5, 0.0]}, index=days)  # 순자산 50% 숏
+    led = run_ledger(w, _ledger_pan(days, hi_mult=2.0, sym="BTCUSDT"), rates=rates, aum=1e7)  # 하루 중 2배 급등
+    d0 = led.iloc[0]
+    assert bool(d0["liquidated"])
+    br = Brackets()
+    mm = br.mm("BTCUSDT", 0.5e7 * 2.0)
+    assert d0["strategy_pnl"] == pytest.approx(-0.5e7 - mm - LIQ_SLIP * 1e7)
+    # 급등이 작으면 청산되지 않는다
+    led2 = run_ledger(w, _ledger_pan(days, hi_mult=1.05, sym="BTCUSDT"), rates=rates, aum=1e7)
+    assert not led2["liquidated"].any()

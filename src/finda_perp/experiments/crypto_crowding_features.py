@@ -17,6 +17,7 @@
     has_exec_bar     그 봉이 실제로 있었는지
     tradable         [T-24h, T+1h) 안에 봉이 하나라도 있는지. 없으면 보유분을 마지막 가격으로 정리
     fund_factor      (T, T+1일] 정산들의 sum(펀딩비 x 정산 mark / vwap_exec). 롱 비중 w의 펀딩 손익 = -w x fund_factor
+    mark_hi_25h/lo   [T, T+1일+1h) mark 1시간봉 최고·최저(원장의 보수적 청산 점검용, 신호에는 쓰지 않음)
 """
 
 from __future__ import annotations
@@ -50,12 +51,12 @@ def _hourly(sym: str, dataset: str, cols: list[str]) -> pd.DataFrame:
 
 
 def build_symbol(sym: str) -> pd.DataFrame:
-    px = _hourly(sym, "klines", ["close", "volume", "quote_volume", "taker_buy_quote_volume"])
+    px = _hourly(sym, "klines", ["high", "low", "close", "volume", "quote_volume", "taker_buy_quote_volume"])
     if px.empty:
         return pd.DataFrame()
     px = px[px["volume"] > 0]
     prem = _hourly(sym, "premiumIndexKlines", ["close"])["close"].rename("premium")
-    mark = _hourly(sym, "markPriceKlines", ["close"])["close"].rename("mark")
+    mark = _hourly(sym, "markPriceKlines", ["high", "low", "close"])
     mpath = cc.METRICS_HOURLY / f"{sym}.csv.gz"
     met = None
     if mpath.exists():
@@ -112,6 +113,14 @@ def daily_from_hourly(px: pd.DataFrame, prem: pd.Series, mark: pd.Series, met: p
     any_bar = has_bar.astype(float).rolling(25, min_periods=1).sum()  # [T-24h, T+1h) = T 봉 포함 과거 25개
     out["tradable"] = (any_bar.reindex(T).fillna(0.0) > 0).to_numpy()
 
+    # 청산 점검용: [T, T+1일+1h) 25개 봉의 mark 최고·최저(없으면 가격 봉 최고·최저)
+    mk = mark.reindex(idx) if len(mark) else pd.DataFrame(index=idx, columns=["high", "low", "close"], dtype=float)
+    hi = mk["high"].where(mk["high"].notna(), px["high"].reindex(idx))
+    lo = mk["low"].where(mk["low"].notna(), px["low"].reindex(idx))
+    # rolling(25)은 그 봉 포함 과거 25개 -> T+24h 봉에서 읽으면 [T, T+25h)
+    out["mark_hi_25h"] = hi.rolling(25, min_periods=1).max().reindex(T + 24 * H).to_numpy()
+    out["mark_lo_25h"] = lo.rolling(25, min_periods=1).min().reindex(T + 24 * H).to_numpy()
+
     # metrics (1시간 묶음, 한 시간 늦게: T-2h 묶음)
     if met is not None and len(met):
         met = met.reindex(idx)
@@ -132,7 +141,7 @@ def daily_from_hourly(px: pd.DataFrame, prem: pd.Series, mark: pd.Series, met: p
         rate = fund["last_funding_rate"].astype(float).to_numpy()
         # 정산 mark: 정산 직전 1시간 mark 봉 종가, 없으면 같은 봉 가격 종가
         bar = st - H
-        m = mark.reindex(bar).to_numpy(dtype=float)
+        m = (mark["close"] if len(mark) else pd.Series(dtype=float)).reindex(bar).to_numpy(dtype=float)
         c = close.reindex(bar).to_numpy(dtype=float)
         mk = np.where(np.isfinite(m), m, c)
         f = pd.DataFrame({"st": st.reset_index(drop=True), "rate": rate, "mark": mk})
