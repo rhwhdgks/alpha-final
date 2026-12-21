@@ -200,3 +200,33 @@ def test_capped_simulation_matches_uncapped_and_limits_trades():
     w2 = w.copy(); w2.iloc[5:, 1] = 0.0
     c2 = simulate_capped(w2, pan, fee_side=0.0002, aum=1e7, cap=0.10)
     assert c2["n_long"].iloc[6:].le(2).all() and c2["n_short"].iloc[6:].le(2).all()
+
+
+def test_exchange_position_limits():
+    from finda_perp.experiments.crypto_crowding_ledger import Brackets, run_ledger
+    br = Brackets()
+    # MYX 구간표: ~1만(10배), ~6만(5배), ~7만(4배), ~70만(3배), ~500만(2배), ~950만(1배)
+    assert br.leverage_for("MYXUSDT", 50_000) == (5.0, 50_000)
+    assert br.leverage_for("MYXUSDT", 180_000) == (3.0, 180_000)
+    assert br.leverage_for("MYXUSDT", 6_000_000) == (1.0, 6_000_000)
+    assert br.leverage_for("MYXUSDT", 20_000_000) == (1.0, 9_500_000)  # 1배 최대 금액까지만
+    days = pd.date_range("2024-01-01", periods=5, freq="D", tz="UTC")
+    rates = pd.Series(0.0, index=days)
+    assert br.leverage_for("MYXUSDT", 5_000_000) == (2.0, 5_000_000)  # 구간 상한은 그 구간에 포함
+    w = pd.DataFrame({"MYXUSDT": 0.55}, index=days)
+    pan = _ledger_pan(days, sym="MYXUSDT")
+    orig = run_ledger(w, pan, rates=rates, aum=1e7)
+    lim = run_ledger(w, pan, rates=rates, aum=1e7, exchange_limits=True)
+    # 550만 달러 포지션: 원래는 증거금 137.5만(4배), 한도 반영 시 1배 구간이라 550만
+    assert orig["margin_need"].iloc[0] == pytest.approx(5.5e6 / 4)
+    assert lim["margin_need"].iloc[0] == pytest.approx(5.5e6)
+    assert lim["cut_gross"].iloc[0] == 0.0
+    # 작은 포지션: 거래소 최소(4만 달러 → 5배 → 8천)가 우리 규칙(1만)보다 작으면 우리 규칙대로
+    small = run_ledger(w * 0.004 / 0.55, pan, rates=rates, aum=1e7, exchange_limits=True)
+    assert small["margin_need"].iloc[0] == pytest.approx(40_000 / 4)
+    # 10만 달러 → 3배 → 3.33만이 우리 규칙(2.5만)보다 크면 거래소 최소대로
+    mid = run_ledger(w * 0.01 / 0.55, pan, rates=rates, aum=1e7, exchange_limits=True)
+    assert mid["margin_need"].iloc[0] == pytest.approx(100_000 / 3)
+    big = run_ledger(w * 2.0, pan, rates=rates, aum=1e7, exchange_limits=True)  # 1,100만 달러 > 1배 최대 950만
+    assert big["gross_usd"].iloc[0] == pytest.approx(9.5e6)
+    assert big["cut_gross"].iloc[0] == pytest.approx(0.15)

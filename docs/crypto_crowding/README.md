@@ -97,6 +97,10 @@
 - 누적 거래비용은 초기자본 대비 수수료와 시장 충격의 합이다.
 - 여유 = 최악 가격일 때 계좌 평가액 ÷ 유지증거금이다. 2025-10-10은 크립토 시장 전체가 크게 폭락한 날이다.
 - OES가 무이자 USDT보다 연 1.4%p 높은 것은 증거금으로 맡긴 몫에서도 국채 이자가 나오기 때문이다.
+- **거래소 코인별 포지션 한도 (판정 뒤 보완):** 바이낸스는 레버리지가 높을수록 들 수 있는 최대 포지션이 작다. 처음 원장은 이를 확인하지 않아, 한도를 지키도록 다시 계산했다. 맡길 증거금은 "총노출 ÷ 4"와 "거래소 최소 증거금" 중 큰 값이다.
+  - 1,000만 달러: OES 44.10% → 44.10%, 무이자 USDT 42.66% → 42.60%. 청산 0건 그대로다.
+  - 5,000만 달러: 원래 규칙으로는 청산 35건(연복리 −76%)이다. 한도를 지키면 담보를 더 맡기게 되어 청산 0건, 연복리 36.2%다.
+  - 처음 적은 방법은 거래소 최소를 우리 규칙 "대신" 써서 담보가 줄고 청산이 났다. 결과를 본 뒤 고쳤고, 그 과정을 [ledger_design.md](ledger_design.md)에 그대로 적었다.
 
 ## 5. 쏠림 팩터는 단순 팩터와 다른가
 
@@ -126,7 +130,7 @@
    - 제한량까지는 1시간 평균가에 체결된다.
    - 시장 충격 비용은 팀 공통 공식대로다.
 
-   또 거래소의 코인별 최대 포지션 한도는 확인하지 않았다.
+   거래소 코인별 포지션 한도는 원장에 반영해 따로 확인했다(4절). 1,000만 달러 결과는 같았다.
 4. **원장 가정:**
    - 탐색 구간에도 국채토큰이 있었다고 가정했다.
    - 하루 단위로 계산한다.
@@ -145,7 +149,6 @@
 
 ## 9. 다음에 할 수 있는 일 (정하지 않음)
 
-- 거래소 코인별 최대 포지션 한도 점검. 원장은 증거금을 총노출의 1/4로 가정했는데(코인별 약 4배 레버리지), 바이낸스는 레버리지가 높을수록 들 수 있는 최대 포지션이 작다. 체결 가능성 점검 때 함께 했어야 했다.
 - 팀 README 비교표 반영은 보류한다. 팀원이 결과를 확인한 뒤 정한다.
 - 참고: 수익이 몇 개 코인에 몰리는 것(7절 1번)은 숏이 몰린 코인의 급등을 잡는다는 가설과 맞는 모습이다. 코인별 비중은 이미 같으므로(한쪽 약 28종목, 각 약 1.8%) 비중 상한 같은 규칙으로 줄일 대상이 아니라, 수익이 드문 사건에 기대어 고르지 않게 나온다는 위험으로 이해한다.
 - 미개봉 구간(2026-11 ~)은 닫아 두었다. 새 버전 시험이나 실전 전 점검에 쓴다.
@@ -164,7 +167,8 @@ python -m finda_perp.experiments.crypto_crowding_features           # 하루 단
 python -m finda_perp.experiments.crypto_crowding_confirm confirm    # 확인 구간 판정과 원장
 python -m finda_perp.experiments.crypto_crowding_diagnostics        # 판정 뒤 점검: 쏠림
 python -m finda_perp.experiments.crypto_crowding_capacity           # 판정 뒤 점검: 체결 가능성
-python -m pytest tests/test_crypto_crowding.py                      # 테스트 9개
+python -m finda_perp.experiments.crypto_crowding_ledger_limits      # 판정 뒤 보완: 거래소 포지션 한도 반영 원장
+python -m pytest tests/test_crypto_crowding.py                      # 테스트 10개
 ```
 
 - 탐색 단계의 선택과 고정 계수는 Git에 있는 `explore_selection.json`과 `extensions_explore_fit.json`을 그대로 쓴다.
@@ -178,5 +182,5 @@ python -m pytest tests/test_crypto_crowding.py                      # 테스트 
 | [decision_log.md](decision_log.md) | 모든 결정과 이유 (1 ~ 21번) |
 | [preregistration_main_signal.md](preregistration_main_signal.md) | 메인 신호 사전등록, 변경 기록 |
 | [preregistration_orderflow_overlay.md](preregistration_orderflow_overlay.md) | 주문흐름 결합·위험 관리 규칙 사전등록, 탐색 결과 |
-| [ledger_design.md](ledger_design.md) | 원장 규칙, 탐색 구간 시험 결과 |
+| [ledger_design.md](ledger_design.md) | 원장 규칙, 탐색 구간 시험 결과, 거래소 포지션 한도 반영 결과 |
 | [confirm_results.md](confirm_results.md) | 확인 구간 결과 전체, 판정 뒤 점검 |

@@ -47,6 +47,17 @@ class Brackets:
         self.fallback_symbol = max(self.tables, key=lambda s: mmr_at(self.tables[s], 500_000.0))
         self.fallback = self.tables[self.fallback_symbol]
 
+    def leverage_for(self, symbol: str, notional: float) -> tuple[float, float]:
+        """이 금액을 들 수 있는 가장 높은 레버리지와 실제로 들 수 있는 금액.
+        금액이 들어가는 구간의 최대 레버리지를 쓴다. 1배로도 최대 금액을 넘으면 최대 금액까지만 든다."""
+        t = self.tables.get(symbol, self.fallback)
+        x = abs(notional)
+        ok = [b["max_lev"] for b in t if b["cap"] >= x]
+        if ok:
+            return float(max(ok)), x
+        top = max(t, key=lambda b: b["cap"])
+        return float(top["max_lev"]), float(top["cap"])
+
     def mm(self, symbol: str, notional: float) -> float:
         t = self.tables.get(symbol, self.fallback)
         x = abs(notional)
@@ -70,7 +81,8 @@ def _arrival(t: pd.Timestamp, fed: pd.DatetimeIndex) -> pd.Timestamp:
 
 def run_ledger(w: pd.DataFrame, pan: dict[str, pd.DataFrame], oes: bool = True, aum: float = P.AUM_USD,
                fee_side: float = P.BASE_FEE_SIDE, brackets: Brackets | None = None,
-               rates: pd.Series | None = None) -> pd.DataFrame:
+               rates: pd.Series | None = None, exchange_limits: bool = False) -> pd.DataFrame:
+    """exchange_limits=True면 코인별 포지션 한도를 반영한다(ledger_design.md 변경 기록). 기본값은 원래 규칙."""
     days, cols = w.index, list(w.columns)
     a = bt.strategy_arrays(w, pan)
     vw = pan["vwap_exec"].reindex(index=days, columns=cols).to_numpy()
@@ -101,13 +113,26 @@ def run_ledger(w: pd.DataFrame, pan: dict[str, pd.DataFrame], oes: bool = True, 
 
         # 2) 거래
         wi = a["W"][i]
+        held_t = np.flatnonzero(wi != 0)
+        lev = np.ones(len(cols))
+        cut = 0.0
+        if exchange_limits and held_t.size:
+            wi = wi.copy()
+            for j in held_t:
+                L, ok_usd = br.leverage_for(cols[j], wi[j] * nav0)
+                lev[j] = L
+                if ok_usd < abs(wi[j]) * nav0:
+                    cut += abs(wi[j]) - ok_usd / nav0
+                    wi[j] = np.sign(wi[j]) * ok_usd / nav0
         d = bt.day_step(bt.drifted(w_prev, r_prev), wi, a["R"][i], a["S"][i], a["Q"][i], a["F"][i], nav0, fee_side)
         cost = (d["fee"] + d["impact"]) * nav0
         cash -= cost
         gross_usd = d["gross"] * nav0
 
         # 3) 담보와 현금 맞추기
-        margin_need = gross_usd / ACCOUNT_LEVERAGE
+        # 거래소 최소 증거금(허용되는 가장 높은 레버리지 기준)은 최소 기준이다. 우리 규칙(총노출 / 4)보다 클 때만 더 맡긴다.
+        exch_min = float(np.sum(np.abs(wi[held_t]) * nav0 / lev[held_t])) if (exchange_limits and held_t.size) else 0.0
+        margin_need = max(gross_usd / ACCOUNT_LEVERAGE, exch_min)
         pledged = min(margin_need / (1 - HAIRCUT), tok) if oes else 0.0
         target = CASH_TARGET * nav0 + (0.0 if oes else margin_need)
         incoming = sum(x[2] for x in pend if x[1] == "cash")
@@ -149,7 +174,9 @@ def run_ledger(w: pd.DataFrame, pan: dict[str, pd.DataFrame], oes: bool = True, 
         rows.append({"T": t, "nav_start": nav0, "nav_end": nav1, "ret": nav1 / nav0 - 1.0,
                      "strategy_pnl": strat_pnl, "cost": cost, "interest": interest, "custody": custody,
                      "cash": cash, "tokens": tok, "pledged": pledged, "in_transit": sum(x[2] for x in pend),
-                     "gross_usd": gross_usd, "margin_ratio_worst": ratio, "liquidated": liquidated})
+                     "gross_usd": gross_usd, "margin_ratio_worst": ratio, "liquidated": liquidated,
+                     "margin_need": margin_need, "exchange_min_margin": exch_min,
+                     "target_gross": float(np.abs(a["W"][i]).sum()), "cut_gross": cut})
         w_prev = np.zeros(len(cols)) if liquidated else wi
         r_prev = np.zeros(len(cols)) if liquidated else a["R"][i]
     return pd.DataFrame(rows).set_index("T")
@@ -177,6 +204,10 @@ def ledger_summary(led: pd.DataFrame, pas: pd.Series, aum: float = P.AUM_USD) ->
         "avg_cash_pct": 100 * float((led["cash"] / led["nav_end"]).mean()),
         "min_cash_pct": 100 * float((led["cash"] / led["nav_end"]).min()),
         "avg_pledged_pct": 100 * float((led["pledged"] / led["nav_end"]).mean()),
+        "avg_margin_need_pct": 100 * float((led["margin_need"] / led["nav_start"]).mean()),
+        "effective_leverage": float(led["gross_usd"].sum() / led["margin_need"].sum()) if led["margin_need"].sum() > 0 else np.nan,
+        "exchange_min_binds_days_pct": 100 * float((led["exchange_min_margin"] > led["gross_usd"] / ACCOUNT_LEVERAGE + 1e-6).mean()),
+        "cut_pct_of_target": 100 * float(led["cut_gross"].sum() / led["target_gross"].sum()) if led["target_gross"].sum() > 0 else 0.0,
     }
 
 
