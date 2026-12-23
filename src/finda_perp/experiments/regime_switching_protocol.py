@@ -19,21 +19,12 @@ THREE OPERATIONAL STATES (eliminating preparation-cost double counting):
        OU cost-amortized carry overlay (`ou_cost_amort`) + Krestenko Fedwire
        `AlphaL` leverage/solvency policy on top of OES USYC collateral.
 
-TRANSITION RULES (strictly causal, prior-day completed funding & Fedwire delay):
-  - PASSIVE_USYC -> WAITING_OES:
-      Triggered when the trailing 30-day equal-weight cross-sectional mean
-      annualized funding rate exceeds `usyc_net_apr + enter_hurdle_ann` (+200 bp/yr)
-      for `enter_confirm_days` (7 consecutive UTC days). Transition executes at
-      the next open Fedwire business day after `settlement_delay_fedwire_days` (1d).
-  - WAITING_OES -> PASSIVE_USYC:
-      Triggered ONLY when zero perp positions are open AND the trailing 30-day
-      mean annualized funding rate remains below `usyc_net_apr + exit_hurdle_ann`
-      (+50 bp/yr, 150bp hysteresis band) for `exit_confirm_days` (14 consecutive
-      UTC days). Unwinds OES collateral to 100% passive USYC on the next open
-      Fedwire day after `settlement_delay_fedwire_days` (1d).
-  - WAITING_OES <-> ACTIVE_OU_CARRY:
-      Governed directly by the frozen OU cost-amortized entry/exit rules and
-      Krestenko Fedwire feasibility gate (with zero extra regime overrides).
+STRICT CAUSALITY RULES (all day `d` decisions depend strictly on `<= d - 1`):
+  - Trailing 30-day equal-weight mean annualized funding rate is shifted by 1 day (`shift(1)`).
+  - USYC yield and `has_open_carry_position` snapshot are ALSO shifted by 1 day (`shift(1)`),
+    preventing any same-day close-position look-ahead.
+  - Missing/NaN spread days reset consecutive confirmation counters rather than carrying stale state.
+  - Input index MUST be a contiguous UTC daily calendar (`freq="D"`).
 """
 from __future__ import annotations
 
@@ -44,7 +35,7 @@ import pandas as pd
 
 
 PROSPECTIVE_ONLY: bool = True
-PROTOCOL_VERSION: str = "1.0.0-frozen"
+PROTOCOL_VERSION: str = "1.0.1-frozen"
 FORWARD_START_UTC: str = "2026-12-24T00:00:00+00:00"
 
 
@@ -62,7 +53,7 @@ class RegimeSwitchingSpec:
     enter_confirm_days: int = 7               # 7 consecutive UTC days above enter hurdle
     exit_confirm_days: int = 14               # 14 consecutive UTC days below exit hurdle
     settlement_delay_fedwire_days: int = 1    # Next open Fedwire business day settlement
-    roundtrip_switch_cost_bp: float = 0.0     # Circle USYC mint/redeem 0bp <= $1M/day; add scenario fee if > $1M
+    one_way_switch_cost_bp: float = 0.0       # Circle USYC mint/redeem 0bp <= $1M/day; set >0 if > $1M/day
     oes_custody_bp_ann: float = 25.0          # Accrues ONLY in WAITING_OES & ACTIVE_OU_CARRY
     passive_custody_bp_ann: float = 0.0       # Zero OES custody fee in PASSIVE_USYC
     passive_cash_buffer: float = 0.0          # 0% cash buffer in PASSIVE_USYC
@@ -77,27 +68,48 @@ def evaluate_daily_regime_states(
     fedwire_open_day: pd.Series,
     has_open_carry_position: pd.Series | None = None,
     spec: RegimeSwitchingSpec = FROZEN_REGIME_SPEC,
+    forward_start_utc: str = FORWARD_START_UTC,
 ) -> pd.DataFrame:
     """Strictly causal daily state machine for prospective forward logging.
 
-    Decision at day `d` uses ONLY completed trailing funding & USYC yield through `d - 1`
-    (`shift(1)`). Pending OES arming/disarming transitions settle only on Fedwire-open days
-    after `settlement_delay_fedwire_days`.
+    Decision at day `d` uses ONLY completed prior-day observations through `d - 1`
+    (`shift(1)` applied to funding, USYC yield, AND `has_open_carry_position`).
+    Pending OES arming/disarming transitions settle only on Fedwire-open days after
+    `settlement_delay_fedwire_days`, and record daily custody and switching fee accruals.
     """
     idx = daily_mean_funding_apr.index
+    if (
+        not isinstance(idx, pd.DatetimeIndex)
+        or not len(idx)
+        or idx.tz is None
+        or not idx.is_unique
+        or not idx.equals(pd.date_range(idx[0], periods=len(idx), freq="D", tz=idx.tz))
+    ):
+        raise ValueError("Inputs must share a contiguous timezone-aware daily DatetimeIndex")
     if not idx.equals(daily_usyc_apr.index) or not idx.equals(fedwire_open_day.index):
         raise ValueError("All daily inputs must share an identical DatetimeIndex")
+    if fedwire_open_day.isna().any():
+        raise ValueError("fedwire_open_day cannot contain NaN")
     if has_open_carry_position is None:
-        has_open = pd.Series(False, index=idx, dtype=bool)
+        has_open_lag = pd.Series(False, index=idx, dtype=bool)
     else:
         if not idx.equals(has_open_carry_position.index):
             raise ValueError("has_open_carry_position index mismatch")
-        has_open = has_open_carry_position.astype(bool)
+        if has_open_carry_position.isna().any():
+            raise ValueError("has_open_carry_position cannot contain NaN")
+        # Strictly causal: day `d` sees prior-day completed end-of-day position snapshot only
+        has_open_lag = has_open_carry_position.astype(bool).shift(1, fill_value=False)
 
     # Strictly causal prior-day trailing averages (day d sees <= d - 1 only)
-    f_roll = daily_mean_funding_apr.rolling(spec.funding_lookback_days, min_periods=spec.funding_lookback_days).mean().shift(1)
-    y_lag = daily_usyc_apr.shift(1)
+    f_roll = (
+        daily_mean_funding_apr.astype(float)
+        .rolling(spec.funding_lookback_days, min_periods=spec.funding_lookback_days)
+        .mean()
+        .shift(1)
+    )
+    y_lag = daily_usyc_apr.astype(float).shift(1)
     spread = f_roll - y_lag
+    fwd_ts = pd.Timestamp(forward_start_utc)
 
     state = MetaState.PASSIVE_USYC
     consec_above = 0
@@ -108,36 +120,42 @@ def evaluate_daily_regime_states(
     rows = []
     for d in idx:
         fw_open = bool(fedwire_open_day.loc[d])
-        open_pos = bool(has_open.loc[d])
+        open_pos = bool(has_open_lag.loc[d])
         sp = float(spread.loc[d]) if pd.notna(spread.loc[d]) else float("nan")
+        switch_cost_today = 0.0
 
         # Settle pending transfer if Fedwire is open and delay has elapsed
         if pending_target is not None and fw_open:
             pending_fedwire_left -= 1
             if pending_fedwire_left <= 0:
                 if pending_target == MetaState.PASSIVE_USYC and open_pos:
-                    # Never disarm OES while an active carry position is still open
+                    # Never disarm OES while prior-day snapshot shows an open carry position
                     pending_fedwire_left = 1
                 else:
+                    if pending_target != state:
+                        switch_cost_today = float(spec.one_way_switch_cost_bp)
                     state = pending_target
                     pending_target = None
                     consec_above = 0
                     consec_below = 0
 
-        # Active carry overrides WAITING_OES label when a position is open
         effective_state = MetaState.ACTIVE_OU_CARRY if (state != MetaState.PASSIVE_USYC and open_pos) else state
+        oes_active = effective_state != MetaState.PASSIVE_USYC
+        custody_bp_day = (spec.oes_custody_bp_ann if oes_active else spec.passive_custody_bp_ann) / 365.0
 
-        # Update consecutive confirmation counters (strictly causal from prior-day spread)
-        if pd.notna(sp):
-            if sp > spec.enter_hurdle_ann:
-                consec_above += 1
-                consec_below = 0
-            elif sp < spec.exit_hurdle_ann:
-                consec_below += 1
-                consec_above = 0
-            else:
-                consec_above = 0
-                consec_below = 0
+        # Update consecutive confirmation counters; NaN resets counters rather than preserving stale runs
+        if pd.isna(sp):
+            consec_above = 0
+            consec_below = 0
+        elif sp > spec.enter_hurdle_ann:
+            consec_above += 1
+            consec_below = 0
+        elif sp < spec.exit_hurdle_ann:
+            consec_below += 1
+            consec_above = 0
+        else:
+            consec_above = 0
+            consec_below = 0
 
         # Queue new transition if none is pending
         if pending_target is None:
@@ -151,11 +169,14 @@ def evaluate_daily_regime_states(
         rows.append(
             {
                 "date_utc": d,
+                "in_prospective_window": bool(d >= fwd_ts),
                 "prior_30d_spread_apr": sp,
                 "fedwire_open": fw_open,
-                "has_open_position": open_pos,
+                "prior_day_open_position": open_pos,
                 "state": effective_state.value,
-                "oes_custody_active": effective_state != MetaState.PASSIVE_USYC,
+                "oes_custody_active": oes_active,
+                "oes_custody_fee_bp_day": round(custody_bp_day, 6),
+                "switch_cost_bp_day": round(switch_cost_today, 4),
                 "pending_target": pending_target.value if pending_target is not None else "",
             }
         )

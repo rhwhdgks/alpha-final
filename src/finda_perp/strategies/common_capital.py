@@ -80,10 +80,11 @@ class _Treasury:
             + (self.spot * spot_price + self.perp_equity(perp_price) + self.haircut_lock).sum()
         )
 
-    def sweep(self, nav, wire):
+    def sweep(self, nav, wire, target_buffer=None):
         if wire:
+            buf = self.buffer if target_buffer is None else float(target_buffer)
             liquid = self.liquid(True)
-            self.cash = min(liquid, self.buffer * nav)
+            self.cash = min(liquid, buf * nav)
             self.token = liquid - self.cash
 
     def plan(
@@ -99,11 +100,13 @@ class _Treasury:
         reserved=0.0,
         rebalance_deadband=0.0,
         impact_ctx=None,
+        target_buffer=None,
     ):
         """Choose quantities once. Unfilled sales and future cash flows cannot finance buys."""
         spot, perp, mark = prices
         nav = self.nav(spot, perp)
-        spendable = max(0.0, self.liquid(wire) - self.buffer * nav - reserved)
+        buf = self.buffer if target_buffer is None else float(target_buffer)
+        spendable = max(0.0, self.liquid(wire) - buf * nav - reserved)
         effective = self.perp_equity(perp) + self.haircut_lock
         unit_margin = np.maximum(0.0, mark / leverage + mark - perp) / (1.0 - self.haircut)
         pair_unit = spot + unit_margin
@@ -554,6 +557,7 @@ def simulate_common_capital(
     impact_y: float = 0.7,
     release_collateral_to_token_when_wire_closed: bool = False,
     emergency_taker_fees: tuple[float, float] | None = None,
+    buffer_series: pd.Series | None = None,
 ):
     """Start with NAV=1. Hourly output is end-of-bar, indexed by bar start (UTC).
 
@@ -565,6 +569,9 @@ def simulate_common_capital(
     `emergency_fill_lag_bars` independently delays emergency interventions (defaults to `crypto_fill_lag_bars`).
     `mmr_brackets` + `aum_usd` enforce Binance tiered maintenance margin (`notional * rate - cum`).
     `on_ledger_impact_aum > 0` embeds `$10M` square-root market impact directly into ledger fills & margin.
+    `buffer_series` optionally supplies a strictly causal hourly target cash fraction in `[0, 1)` aligned
+    to the market grid (value at bar `t` must depend only on completed bars `<= t - 1` and deterministic
+    calendars); when omitted, scalar `buffer` is used identically everywhere.
     """
     emerg_lag = crypto_fill_lag_bars if emergency_fill_lag_bars is None else int(emergency_fill_lag_bars)
     if not panels or not 0 <= buffer < 1 or not 0 < cap <= 1:
@@ -593,10 +600,20 @@ def simulate_common_capital(
         raise ValueError("Misaligned common capital inputs")
     if not np.isfinite(token_hourly).all() or wire_open.isna().any():
         raise ValueError("Incomplete collateral inputs")
+    if buffer_series is not None:
+        if not buffer_series.index.equals(index):
+            raise ValueError("Misaligned buffer_series input")
+        buf_arr = buffer_series.to_numpy(dtype=float)
+        if not (np.isfinite(buf_arr).all() and (buf_arr >= 0.0).all() and (buf_arr < 1.0).all()):
+            raise ValueError("Invalid buffer_series values; require finite values in [0, 1)")
+        init_buffer = float(buf_arr[0])
+    else:
+        buf_arr = None
+        init_buffer = float(buffer)
     state = _Treasury(
         symbols,
         equity_symbols,
-        buffer,
+        init_buffer,
         margin_haircut=margin_haircut,
         margin_yield_equities=margin_yield_equities,
         mmr_brackets=mmr_brackets,
@@ -844,18 +861,21 @@ def simulate_common_capital(
         buy = close & ~blocked & ~sells & (((state.short == 0) & enters[t]) | ((state.short > 0) & resize[t]))
         if t == len(index) - 1:
             buy[:] = sells[:] = False
+        buf_t = float(buf_arr[t]) if buf_arr is not None else float(buffer)
         equity_plan, reserved = state.plan(
-            buy, sells, prices, fees, lev[t], wire, cap_grid[t], scale[t], rebalance_deadband=rebalance_deadband
+            buy, sells, prices, fees, lev[t], wire, cap_grid[t], scale[t],
+            rebalance_deadband=rebalance_deadband, target_buffer=buf_t,
         )
         skipped_eq_resize = wire & buy & (state.short > 0) & ~np.isfinite(equity_plan)
-        equity_floor = buffer * state.nav(prices[0], prices[1])
+        equity_floor = buf_t * state.nav(prices[0], prices[1])
 
         failed_late = book_events(t, True, now, close, flow)
         failed_high = state.liquidate(
             mh[t], mmr[t], t, end - datetime.timedelta(milliseconds=1), close, True, flow
         )
-        # Snapshot both idle token (including any haircut reserve returned on intrabar liquidation)
+        # Snapshot pre-sweep cash, idle token (including any haircut reserve returned on intrabar liquidation),
         # and surviving posted principal consistently at end-of-hour before crediting yield/custody.
+        flow["cash_accrual_base"] = state.cash
         flow["idle_accrual_base"] = state.token
         flow["idle_yield"] = state.token * rates[t]
         state.token += flow["idle_yield"]
@@ -925,6 +945,7 @@ def simulate_common_capital(
                     | ((state.short > 0) & resize[k] & (k >= state.next_resize))
                 )
             )
+            buf_k = float(buf_arr[k]) if buf_arr is not None else float(buffer)
             plan_impact_ctx = (qvol_arr[t], v1h_arr[t]) if on_ledger_impact_aum > 0.0 else None
             next_plan, next_claims = state.plan(
                 buy,
@@ -938,13 +959,14 @@ def simulate_common_capital(
                 reserved.sum(),
                 rebalance_deadband=rebalance_deadband,
                 impact_ctx=plan_impact_ctx,
+                target_buffer=buf_k,
             )
             skipped_next_crypto = (
                 wire_flags[k] & buy & (state.short > 0) & ~np.isfinite(next_plan)
                 if rebalance_deadband > 0.0
                 else no_skip.copy()
             )
-            next_floor = buffer * state.nav(prices[0], prices[1])
+            next_floor = buf_k * state.nav(prices[0], prices[1])
             # Strictly causal Krestenko §VIII.B lower-bound check & target qty at bar t close (`mark[t]`, `sv[t]`, `pv[t]`)
             emerg_target_q = empty.copy()
             if has_alpha_lower:
@@ -1039,7 +1061,7 @@ def simulate_common_capital(
             ).sum()
         )
         nav = state.nav(sv[t], pv[t])
-        state.sweep(nav, wire)
+        state.sweep(nav, wire, target_buffer=buf_t)
         marked = state.perp_equity(pv[t])
         spent = state.spot * sv[t] + marked + state.haircut_lock
         short = state.short * mark[t]
