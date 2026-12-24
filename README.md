@@ -98,6 +98,9 @@ python -m finda_perp.experiments.crypto_ou_carry
 - **펀딩 캐리 이론·다중검정 완결**: 사전 손익분기 허들($f^*$), 정산 직전 노출 기준 타이밍 공분산($\operatorname{Cov}(q,f)$), 사전 동일 익스포저 고정배율 대조군, 비중첩 8시간 `AR(1)` Bellman(본표본 `BTC·ETH 4.10%`, `t_14 = +0.48`), 6개 전략 동시 `Hansen SPA`(Stress `p = 0.0120`, Main `p = 0.5892`)를 통합 산출했다. [검산 기록](docs/verification_audit_log.md#carry-theory-audit)
 - **현물 매수 없는 파생–파생 상대가치 (`Perpetual–Dated RV` · 캘린더)**: 사전동결 커밋 `06ec085` 기준 22개 완료 분기(`$100만`, 24시간 TWAP)에서 `Perpetual–Dated RV`는 Stress/Main × BTC/ETH 4개 셀 모두 스트레스 비용 후 양수(Stress BTC `+$56,915`, 최대승 제외 `+$19,702`, 참여율 `3.82%` 통과)였으나, 본표본(`BTC +$5,357`, `ETH +$15,215`)은 `240628` 단일 분기에 집중됐고 OES 준비비용(`53bp/년`)을 단독 충당하지 못했다. 캘린더 롤오버(`T-7d → T-1d`)는 스트레스 승 0건으로 기각했다. [검산 기록](docs/verification_audit_log.md#perp-dated-rv)
 - **OI 급감·베이시스 왜곡 8시간 이벤트**: 비용 전 손익과 `+7일` 플레이스보 대비는 Arm 1·2 모두 양수였으나, 충격 시 분기물 거래량 급감(Arm 1 참여율 `69~148%`)과 수수료·충격(Arm 2)으로 순손익이 음수였다. [검산 기록](docs/verification_audit_log.md#oi-dislocation)
+- **비-펀딩 오버레이 (`deribit_vrp` · `rwa_credit_spread`, 사전동결 `0d13616`)**:
+  - **Deribit BTC·ETH 옵션 VRP**: `[08:00,09:00)→[09:00,10:00)` 2단계 인과 체결, 공식 만기 결제 TWAP, 고정달러 NAV, 50/50 예산(`$200만`) 기준으로 관측 101주(`2024.11~2026.10`) 및 `USYC` 66주 **108개 전 조합 기각**(BTC 상시 스트레스 스트랭글 본표본 `−1.60%p`, `USYC` `−1.66%p`; 1시간 공개 오더북 참여율 중앙값 BTC `617%`·ETH `2,201%`). [검산 기록](docs/verification_audit_log.md#deribit-vrp)
+  - **온체인 일반 USDC 풀 금리 스프레드 상한 진단 (`Aave v3` · `Compound v3`)**: APR/APY 통일·달러 부채 원장·비대칭 수수료·말일 청산·완전 일력 기준, 순수 국채 루핑(상시 `−4.59~−5.07%p`)과 `sUSDS`(`−0.03~−0.38%p`)는 전 구간 기각. 비국채 합성 크레딧 `sUSDe`(`LTV 50%`)만 2024년 고펀딩기를 포함한 본표본(944일)에서 스트레스 인과 **`+0.47~+0.64%p`**(`p = 0.0012~0.012`)를 통과했으나, `USYC` 출시 후(464일)에는 **`−0.11~−0.13%p`**(상시도 `−0.02~−0.08%p`)로 전면 붕괴했다. [검산 기록](docs/verification_audit_log.md#rwa-credit-spread)
 
 ## 추가 검증 · 매분 탐색과 현물·선물 호가 검증
 
