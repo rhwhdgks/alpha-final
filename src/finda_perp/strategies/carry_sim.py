@@ -1104,7 +1104,7 @@ def compute_fixed_path_2x2_attribution(
     """
     base_h0 = CollateralSpec("USDT_0_0", "zero", "zero", haircut=0.0, fee_drag_ann=0.0)
     base_h = CollateralSpec("ZeroYield_MatchedH", "zero", "zero", haircut=haircut, fee_drag_ann=0.0)
-    s_h0, _ = simulate_carry_p0_fixed(df, leverage=leverage, spec=base_h0, tier=tier, rebal_hours=rebal_hours, initial_wealth=initial_wealth)
+    s_h0, curve_h0 = simulate_carry_p0_fixed(df, leverage=leverage, spec=base_h0, tier=tier, rebal_hours=rebal_hours, initial_wealth=initial_wealth)
     s_h, curve_h = simulate_carry_p0_fixed(df, leverage=leverage, spec=base_h, tier=tier, rebal_hours=rebal_hours, initial_wealth=initial_wealth)
 
     dtb3 = df["dtb3"].to_numpy(dtype=float)
@@ -1112,7 +1112,8 @@ def compute_fixed_path_2x2_attribution(
     idle_add = float(np.sum(curve_h["idle_bal"].to_numpy() * r_tt_h))
     margin_add = float(np.sum(curve_h["margin_bal"].to_numpy() * r_tt_h))
     years = max(len(df) / HOURS_PER_YEAR, 1e-6)
-    haircut_drag_nav = float(s_h["FinalNAV"] - s_h0["FinalNAV"])
+    # Use full-precision terminal NAVs (not 4-decimal rounded summary FinalNAV) so small haircut drags never round to 0bp
+    haircut_drag_nav = float(curve_h["nav"].iloc[-1] - curve_h0["nav"].iloc[-1])
 
     tot_yield = idle_add + margin_add
     idle_share = (idle_add / tot_yield * 100.0) if tot_yield > 1e-12 else 0.0

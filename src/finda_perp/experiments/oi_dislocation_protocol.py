@@ -42,9 +42,11 @@ Execution, Costs, Controls & Advance Hurdles
 - Assets: `BTCUSDT`, `ETHUSDT`.
 - Primary sample: `2024-04-01` through `2026-10-31` (using prior 180d from
   `2023-10-01` strictly for causal quantile warm-up).
-- Strict execution lag: signal observed at hour `t` close -> enter at hour
-  `t + 1` VWAP (`quote_volume / volume`) -> exit at hour `t + 1 + H` VWAP.
-  Never fill at the triggering bar's close.
+- Strict execution lag: signal observed at hour `t` close -> fixed quantity
+  sized from prior close `t` (`decision_ts < fill_ts`) -> enter at hour `t + 1`
+  -> exit at hour `t + 1 + H` (exact `quote_volume / volume` VWAP on quarterly
+  delivery futures; `OHLC4 = (O+H+L+C)/4` proxy on cached perp/spot panels where
+  base volume is omitted). Never fill at the triggering bar's close.
 - Non-overlapping cooldown: ignore new triggers for the same asset within
   `24` hours of an active event entry.
 - Holding horizons: `H = 8h` (primary), `H = 24h` (robustness).

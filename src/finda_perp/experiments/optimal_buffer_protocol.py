@@ -49,8 +49,8 @@ BASELINE_BUFFER: float = 0.05
 DYNAMIC_BUFFER_SPEC = DynamicBufferSpec()
 
 # Frozen evaluation windows (matching existing repository benchmark windows)
-# - Stress: 2021-04-01 .. 2024-03-31 (DTB3 - 15bp, continuous hourly accrual)
-# - Main: 2024-04-01 .. 2026-10-31 (DTB3 - 15bp, continuous hourly accrual)
+# - Stress: 2021-04-01 .. 2024-03-31 (DTB3 - 20bp continuous hourly accrual, matching crypto_dynamic_collateral.py)
+# - Main: 2024-04-01 .. 2026-10-31 (DTB3 - 20bp continuous hourly accrual, matching crypto_dynamic_collateral.py)
 # - USYC_Published: 2025-07-25 .. 2026-10-31 (464d exact Ethereum USYC NAV oracle prints)
 # - USYC_Published_UniformAccrual: 464d USYC economic accrual sensitivity distributing each
 #     inter-report compounded return evenly across elapsed hours to eliminate Monday lump-sum
@@ -120,21 +120,31 @@ def usyc_uniform_accrual_hourly(report: pd.DataFrame, clock: pd.DatetimeIndex) -
     rets = rep[ret_col].astype(float).to_list()
     out = pd.Series(0.0, index=clock, dtype=float)
     clock_set_start, clock_set_end = clock[0], clock[-1]
+    # Handle the first report if it falls inside `clock` and carries a finite return
+    if len(hours) > 0 and clock_set_start <= hours[0] <= clock_set_end and np.isfinite(rets[0]):
+        n_h0 = int(round((hours[0] - clock_set_start).total_seconds() / 3600.0)) + 1
+        if n_h0 > 0:
+            out.loc[clock_set_start : hours[0]] = float(np.expm1(np.log1p(rets[0]) / n_h0))
     for i in range(1, len(hours)):
         t_prev = hours[i - 1]
         t_curr = hours[i]
         r_tot = rets[i]
         if not np.isfinite(r_tot) or t_curr <= t_prev:
             continue
-        # Interval (t_prev, t_curr] covers exactly n_h hourly bars: t_prev + 1h .. t_curr
-        n_h = int(round((t_curr - t_prev).total_seconds() / 3600.0))
+        # Only distribute reports whose publication falls inside `clock` (exact match to oracle-print accrual set).
+        if t_curr < clock_set_start or t_curr > clock_set_end:
+            continue
+        seg_start = max(t_prev + pd.Timedelta(hours=1), clock_set_start)
+        seg_end = min(t_curr, clock_set_end)
+        if seg_start > seg_end:
+            continue
+        # Use exact in-clock elapsed hour count so full-window compounded return equals exact oracle cumulative return
+        # even on the first report whose prior report timestamp predates `clock[0]`.
+        n_h = int(round((seg_end - seg_start).total_seconds() / 3600.0)) + 1
         if n_h <= 0:
             continue
         r_h = float(np.expm1(np.log1p(r_tot) / n_h))
-        seg_start = max(t_prev + pd.Timedelta(hours=1), clock_set_start)
-        seg_end = min(t_curr, clock_set_end)
-        if seg_start <= seg_end:
-            out.loc[seg_start:seg_end] = r_h
+        out.loc[seg_start:seg_end] = r_h
     return out
 
 

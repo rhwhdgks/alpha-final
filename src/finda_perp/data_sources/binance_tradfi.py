@@ -87,17 +87,17 @@ def _fetch_bytes(url: str, timeout: int = 15, retries: int = 3) -> bytes | None:
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 return None
+            if attempt + 1 == retries:
+                raise
             if e.code in (418, 429):
                 time.sleep(2.0 * (attempt + 1))
                 continue
-            if attempt + 1 == retries:
-                raise
             time.sleep(0.5 * (attempt + 1))
         except Exception:
             if attempt + 1 == retries:
                 raise
             time.sleep(0.5 * (attempt + 1))
-    return None
+    raise RuntimeError(f"Exhausted retries fetching {url}")
 
 
 def _paginate_fapi_klines(endpoint: str, symbol: str, start_ms: int, end_ms: int, interval: str = "1h") -> list:
@@ -326,6 +326,8 @@ def build_tradfi_daily_panels(
       - Execution occurs strictly AFTER `decision_ts` at `fill_utc = close_utc + fill_delay_hours` (default +1h bar open).
       - Holding window `[fill_utc(D), fill_utc(D_next))` aligns exact funding settlements and synchronous hourly mark prices.
     """
+    if fill_delay_hours <= 0:
+        raise ValueError("fill_delay_hours must be strictly positive (decision_ts < fill_ts)")
     meta = json.loads((data_dir / "universe_meta.json").read_text(encoding="utf-8"))
     nyse_dates = build_nyse_trading_dates_2026("2026-01-28", meta["end_date"])
     close_utc_map = {d: us_market_close_utc(d) for d in nyse_dates}
@@ -384,11 +386,15 @@ def build_tradfi_daily_panels(
                 if reg_bars["prem_close"].notna().any():
                     panels["prem_reg_mean"].loc[d, sym] = float(reg_bars["prem_close"].mean())
 
-                qvol = float(reg_bars["quote_volume"].fillna(0.0).sum())
-                tbuy = float(reg_bars["taker_buy_quote_vol"].fillna(0.0).sum())
-                panels["reg_qvol"].loc[d, sym] = qvol
-                if qvol > 0.0:
-                    panels["orderflow_imb"].loc[d, sym] = (2.0 * tbuy - qvol) / qvol
+                qvol_s = pd.to_numeric(reg_bars["quote_volume"], errors="coerce")
+                tbuy_s = pd.to_numeric(reg_bars["taker_buy_quote_vol"], errors="coerce")
+                if qvol_s.notna().any():
+                    qvol = float(qvol_s.fillna(0.0).sum())
+                    panels["reg_qvol"].loc[d, sym] = qvol
+                    # Only compute orderflow imbalance when taker buy volume is observed (never impute NaN -> -1)
+                    if qvol > 0.0 and tbuy_s[qvol_s.fillna(0.0) > 0.0].notna().all():
+                        tbuy = float(tbuy_s.fillna(0.0).sum())
+                        panels["orderflow_imb"].loc[d, sym] = (2.0 * tbuy - qvol) / qvol
 
                 if reg_last_open_utc in reg_bars.index and np.isfinite(reg_bars.loc[reg_last_open_utc, "close"]):
                     c_now = float(reg_bars.loc[reg_last_open_utc, "close"])

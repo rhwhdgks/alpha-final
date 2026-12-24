@@ -191,7 +191,11 @@ def _diagnostics(book: pd.DataFrame, start: pd.Timestamp, stop: pd.Timestamp) ->
 
 def _fixed_order_cells(book, token_rate, periods, policy):
     """Attribute simple interest off-ledger on one zero-yield execution path."""
-    if not book.index.equals(token_rate.index) or book.idle_yield.ne(0).any():
+    if (
+        not book.index.equals(token_rate.index)
+        or book.idle_yield.ne(0).any()
+        or ("margin_yield" in book.columns and book.margin_yield.ne(0).any())
+    ):
         raise ValueError("Fixed-order attribution requires an aligned zero-yield book")
     bases = book[["idle_accrual_base", "margin_accrual_base", "equity_margin_accrual_base"]]
     if not np.isfinite(bases).all().all() or (bases < -1e-12).any().any():

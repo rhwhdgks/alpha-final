@@ -191,6 +191,8 @@ def hourly_returns(reports, clock):
     if reports.empty:
         raise ValueError("Missing or invalid report returns")
     pub_utc = pd.to_datetime(reports.published, utc=True)
+    if pub_utc.isna().any():
+        raise ValueError("Missing or NaT publication timestamp in reports")
     mask = (pub_utc >= clock[0]) & (pub_utc < clock[-1] + pd.Timedelta(hours=1))
     events = reports.loc[mask]
     if events.empty:

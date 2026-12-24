@@ -89,13 +89,17 @@ def test_deribit_hedge_funding_respects_post_entry_boundary_and_causal_mark():
     entry = pd.Timestamp("2025-08-01 08:00:00", tz="UTC")
     exp = pd.Timestamp("2025-08-08 08:00:00", tz="UTC")
     idx = pd.date_range(entry, exp, freq="h", tz="UTC")
-    # Spot/perp moves up on Day 1 so short strangle has net negative delta -> hedge goes LONG perp
-    f_px = pd.Series(100_000.0, index=idx)
-    f_px.loc[entry + pd.Timedelta(days=1):] = 108_000.0
+    # Spot/perp moves up by Day 1 07:00 UTC close (prior completed bar) to 107,000,
+    # then gaps to 108,000 at Day 1 08:00 UTC open (`d_ts`): delta MUST be computed from 107,000 (`d_ts - 1h` F_close),
+    # NOT 108,000 (`d_ts` F_open), enforcing strict `decision_ts < fill_ts`!
+    f_open = pd.Series(100_000.0, index=idx)
+    f_close = pd.Series(100_000.0, index=idx)
+    f_close.loc[entry + pd.Timedelta(days=1) - pd.Timedelta(hours=1):] = 107_000.0
+    f_open.loc[entry + pd.Timedelta(days=1):] = 108_000.0
     # Distinct price at 16:00 settlement hour to verify causal mark fallback when funding_mark_price is NaN
     settle_ts = entry + pd.Timedelta(days=1, hours=8)  # Day 1 16:00 UTC
-    f_px.loc[settle_ts] = 105_000.0
-    panel = pd.DataFrame({"S_open": f_px, "F_open": f_px})
+    f_open.loc[settle_ts] = 105_000.0
+    panel = pd.DataFrame({"S_open": f_open, "F_open": f_open, "F_close": f_close})
     dvol = pd.Series(50.0, index=pd.date_range("2025-07-25", "2025-08-10", freq="D", tz="UTC"))
 
     # Two funding events:
@@ -109,12 +113,18 @@ def test_deribit_hedge_funding_respects_post_entry_boundary_and_causal_mark():
     sc = dict(strike=105_000.0, iv=0.50)
     sp = dict(strike=95_000.0, iv=0.50)
     _, fund_pnl, _, _ = _simulate_cycle_hedge(sc, sp, None, None, 10.0, entry, exp, panel, fund_raw, dvol)
-    # Compute expected Day 1 hedge position
+    # Expected Day 1 hedge position uses strictly prior completed bar close (107,000), NOT fill open (108,000)
     tau1 = 6.0 / 365.0
-    opt_d1 = -b76_delta(108_000.0, 105_000.0, tau1, 0.50, True) - b76_delta(108_000.0, 95_000.0, tau1, 0.50, False)
+    opt_d1 = -b76_delta(107_000.0, 105_000.0, tau1, 0.50, True) - b76_delta(107_000.0, 95_000.0, tau1, 0.50, False)
     pos1 = -10.0 * opt_d1
     expected_fund = -pos1 * 0.001 * 105_000.0
     assert fund_pnl == pytest.approx(expected_fund, rel=1e-9)
+
+    # Mutating Day 1 08:00 F_open (fill price) MUST NOT change Day 1 hedge delta/quantity or funding PnL!
+    panel_mut = panel.copy()
+    panel_mut.loc[entry + pd.Timedelta(days=1), "F_open"] = 112_000.0
+    _, fund_pnl_mut, _, _ = _simulate_cycle_hedge(sc, sp, None, None, 10.0, entry, exp, panel_mut, fund_raw, dvol)
+    assert fund_pnl_mut == pytest.approx(expected_fund, rel=1e-9)
 
 
 def test_deribit_fixed_dollar_nav_recursion_and_stress_only_hurdle():

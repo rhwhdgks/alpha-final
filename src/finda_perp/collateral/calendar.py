@@ -80,6 +80,8 @@ def next_redemption_settlement_et(
     """
     if request_dt.tzinfo is None:
         raise ValueError("request_dt must be timezone-aware")
+    if settle_bdays < 0:
+        raise ValueError("settle_bdays must be non-negative")
     req_et = request_dt.astimezone(ET)
     req_date_str = req_et.strftime("%Y-%m-%d")
 
@@ -100,4 +102,13 @@ def next_redemption_settlement_et(
         raise ValueError("Settlement date exceeds provided fedwire_open_dates range")
 
     sd = dt.date.fromisoformat(fed_strs[settle_idx])
-    return dt.datetime(sd.year, sd.month, sd.day, settle_hour_et, 0, tzinfo=ET)
+    settle_dt = dt.datetime(sd.year, sd.month, sd.day, settle_hour_et, 0, tzinfo=ET)
+    # T+0 guard: if cutoff_hour_et > settle_hour_et and request occurred after today's settle_hour_et,
+    # roll cleanly to the next open Fedwire settlement slot instead of returning a past timestamp.
+    if settle_dt < req_et:
+        settle_idx += 1
+        if settle_idx >= len(fed_strs):
+            raise ValueError("Settlement date exceeds provided fedwire_open_dates range")
+        sd = dt.date.fromisoformat(fed_strs[settle_idx])
+        settle_dt = dt.datetime(sd.year, sd.month, sd.day, settle_hour_et, 0, tzinfo=ET)
+    return settle_dt

@@ -1,6 +1,8 @@
 """Exact margin buffer, asymmetric leverage upper bounds, and collateral availability invariants."""
 from __future__ import annotations
 
+import math
+
 
 def required_margin_ratio(adverse_move: float, mmr: float, direction: int) -> float:
     """Exact required effective initial margin ratio (M_eff / N_entry) to survive an adverse move.
@@ -14,6 +16,8 @@ def required_margin_ratio(adverse_move: float, mmr: float, direction: int) -> fl
     """
     if direction not in (-1, 1):
         raise ValueError("direction must be +1 (long) or -1 (short)")
+    if not (math.isfinite(adverse_move) and math.isfinite(mmr)):
+        raise ValueError("adverse_move and mmr must be finite")
     if adverse_move < 0.0 or mmr < 0.0:
         raise ValueError("adverse_move and mmr must be non-negative")
     if direction == 1 and adverse_move >= 1.0:
@@ -25,6 +29,8 @@ def required_margin_ratio(adverse_move: float, mmr: float, direction: int) -> fl
 
 def max_safe_leverage_short(mae_quantile: float, mmr: float, safety_mult: float = 1.0) -> float:
     """Exact maximum isolated leverage L for a SHORT perp surviving `c * MAE` adverse rally."""
+    if not (math.isfinite(mae_quantile) and math.isfinite(mmr) and math.isfinite(safety_mult)):
+        raise ValueError("mae_quantile, mmr, and safety_mult must be finite")
     a = safety_mult * mae_quantile
     req = required_margin_ratio(a, mmr, direction=-1)
     return 1.0 / req if req > 0.0 else float("inf")
@@ -32,6 +38,8 @@ def max_safe_leverage_short(mae_quantile: float, mmr: float, safety_mult: float 
 
 def max_safe_leverage_long(mae_quantile: float, mmr: float, safety_mult: float = 1.0) -> float:
     """Exact maximum isolated leverage L for a LONG perp surviving `c * MAE` adverse drop."""
+    if not (math.isfinite(mae_quantile) and math.isfinite(mmr) and math.isfinite(safety_mult)):
+        raise ValueError("mae_quantile, mmr, and safety_mult must be finite")
     a = safety_mult * mae_quantile
     req = required_margin_ratio(a, mmr, direction=+1)
     return 1.0 / req if req > 0.0 else float("inf")
