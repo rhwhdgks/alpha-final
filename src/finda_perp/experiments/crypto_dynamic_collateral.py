@@ -244,10 +244,11 @@ def _load_funding_events_for_clock(
     funding_px: pd.Series,
     expected_rates: pd.Series,
     raw_dir: Path = Path(__file__).resolve().parents[3] / "data" / "raw" / "crypto_arb",
+    *, events: pd.DataFrame | None = None,
 ) -> pd.Series:
     """Load exact Binance millisecond funding timestamps into per-bar `(offset_ms, rate, price)` event lists."""
     fpath = raw_dir / f"{sym}_funding_raw.csv"
-    raw = pd.read_csv(fpath)
+    raw = pd.read_csv(fpath) if events is None else events.copy()
     raw["bt"] = pd.to_datetime(raw["bar_time"], utc=True)
     raw = raw.loc[raw["bt"].between(clock[0], clock[-1])].sort_values("bt").copy()
     # One settlement per funded hour in these five panels. The event path replaces
@@ -283,9 +284,14 @@ def _he_daily_signal(rho: pd.Series, threshold: float) -> pd.DataFrame:
     })
 
 
-def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END) -> dict:
+def prepare_crypto_context(
+    start: pd.Timestamp = START, end: pd.Timestamp = END, *,
+    histories: dict[str, pd.DataFrame] | None = None,
+    raw_events: dict[str, pd.DataFrame] | None = None,
+) -> dict:
     """Build 5-coin hourly panels, Fedwire horizons, Krestenko schedules and three signals."""
-    histories = load_asset_panels()
+    if histories is None:
+        histories = load_asset_panels()
     clock = pd.date_range(start, end, freq="h", name="time")
     spot_fee, perp_fee = FEE_TIERS["low"]
     wire_s = pd.Series(build_fedwire_hourly_mask(pd.Series(clock)), index=clock)
@@ -400,7 +406,10 @@ def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END)
         if funding_px.loc[has_f].isna().any():
             raise ValueError(f"[{sym}] Residual NaN in funding settlement price on funded bars")
         fund_cash = (funding_px.loc[has_f] * w.loc[has_f, "fr"]).reindex(clock, fill_value=0.0)
-        funding_events_map[sym] = _load_funding_events_for_clock(sym, clock, funding_px, w.loc[has_f, "fr"])
+        event_args = {} if raw_events is None else {"events": raw_events[sym]}
+        funding_events_map[sym] = _load_funding_events_for_clock(
+            sym, clock, funding_px, w.loc[has_f, "fr"], **event_args
+        )
 
         # Strictly causal 7-day rolling annualized funding vs H.15 16:15 ET published DTB3 (discount-basis proxy)
         # Zero-crossing sign rule (zero free thresholds): enter when 7d excess funding > 0, exit when <= 0.
@@ -505,8 +514,8 @@ def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END)
     decision_15 = clock[is_15_clk]
     # Evaluate strictly causally at clock[0] and every 15:00 UTC bar (zero .bfill() anywhere)
     eval_ts = pd.DatetimeIndex([clock[0]]).union(decision_15)
-    ou_cache: dict[int, float] = {}
-    kappa_eval_vals = np.full(len(eval_ts), np.nan, dtype=float)
+    ou_cache: dict[int, tuple[float, float, float]] = {}
+    ou_estimates = np.empty((len(eval_ts), 3))
     for idx_d, dt_ts in enumerate(eval_ts):
         decision_ts = dt_ts - pd.Timedelta(milliseconds=1)
         sub_p = pairs_df.loc[pairs_df["avail_ts"] <= decision_ts]
@@ -514,10 +523,10 @@ def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END)
         if n_p < 30:
             raise RuntimeError(f"Insufficient pre-sample non-overlapping 7d OU pairs ({n_p} < 30) at {dt_ts}")
         if n_p not in ou_cache:
-            k_hat, _, _ = fit_pooled_ou_5session(sub_p, zero_mean=False)
-            ou_cache[n_p] = float(k_hat)
-        kappa_eval_vals[idx_d] = ou_cache[n_p]
-    kappa_hourly = pd.Series(kappa_eval_vals, index=eval_ts, dtype=float).reindex(clock).ffill()
+            ou_cache[n_p] = fit_pooled_ou_5session(sub_p, zero_mean=False)
+        ou_estimates[idx_d] = ou_cache[n_p]
+    ou_fits = pd.DataFrame(ou_estimates, index=eval_ts, columns=["kappa", "sigma", "mu"])
+    kappa_hourly = ou_fits.kappa.reindex(clock).ffill()
     q_ref_usd = 10e6 / float(len(SYMBOLS))
     is_15_s = pd.Series(is_15_clk, index=clock, dtype=bool)
     for sym in SYMBOLS:
@@ -560,6 +569,9 @@ def prepare_crypto_context(start: pd.Timestamp = START, end: pd.Timestamp = END)
         "raw_tradable_map": raw_tradable_map,
         "he_signals": he_signals,
         "ou_signals": ou_signals,
+        "ou_fits": ou_fits,
+        "ou_pairs": pairs_df,
+        "excess_funding": ex_fr_map,
         "funding_events_map": funding_events_map,
     }
 
