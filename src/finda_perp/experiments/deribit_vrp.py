@@ -41,6 +41,7 @@ import pandas as pd
 from scipy.stats import norm
 
 from finda_perp.collateral.token_reports import hourly_returns, load_reports
+from finda_perp.evaluation import expected_shortfall_returns
 from finda_perp.experiments.carry_theory_audit import newey_west_test
 from finda_perp.experiments.crypto_dynamic_collateral import prepare_crypto_context
 from finda_perp.experiments.deribit_vrp_protocol import (
@@ -459,25 +460,31 @@ def _simulate_cycle_hedge(
     for d_ts in hedge_days:
         if d_ts not in perp_panel.index:
             raise ValueError(f"Missing perp hourly bar at hedge timestamp {d_ts}")
+        obs_ts = d_ts - pd.Timedelta(hours=1)
+        if obs_ts not in perp_panel.index or "F_close" not in perp_panel.columns:
+            raise ValueError(f"Strict causal hedging requires prior completed hour F_close at {obs_ts}")
+        obs_px = float(perp_panel.at[obs_ts, "F_close"])
         px = float(perp_panel.at[d_ts, "F_open"])
-        if not (np.isfinite(px) and px > 0):
-            raise ValueError(f"Non-positive perp price at {d_ts}")
+        if not (np.isfinite(obs_px) and obs_px > 0 and np.isfinite(px) and px > 0):
+            raise ValueError(f"Non-positive perp observation or fill price at {obs_ts}/{d_ts}")
         if pos != 0.0:
             price_pnl += pos * (px - last_px)
             fund_pnl += _apply_funding(prev_ts, d_ts, pos)
+        # Strictly causal (`decision_ts < fill_ts`): compute Black-76 delta from prior completed
+        # hour's close (`obs_ts = d_ts - 1h`), then execute `target_pos` at `d_ts` open (`px`).
         tau_rem = float((expiry_ts - d_ts).total_seconds() / (365.0 * 86400.0))
         prior_day = (d_ts - pd.Timedelta(days=1)).floor("D")
         iv_ref = float(dvol.get(prior_day, np.nan)) / 100.0
         if not np.isfinite(iv_ref) or iv_ref <= 0.05:
             iv_ref = 0.5 * (short_call["iv"] + short_put["iv"])
         opt_delta = (
-            -b76_delta(px, short_call["strike"], tau_rem, iv_ref, True)
-            - b76_delta(px, short_put["strike"], tau_rem, iv_ref, False)
+            -b76_delta(obs_px, short_call["strike"], tau_rem, iv_ref, True)
+            - b76_delta(obs_px, short_put["strike"], tau_rem, iv_ref, False)
         )
         if wing_call is not None and wing_put is not None:
             opt_delta += (
-                b76_delta(px, wing_call["strike"], tau_rem, iv_ref, True)
-                + b76_delta(px, wing_put["strike"], tau_rem, iv_ref, False)
+                b76_delta(obs_px, wing_call["strike"], tau_rem, iv_ref, True)
+                + b76_delta(obs_px, wing_put["strike"], tau_rem, iv_ref, False)
             )
         max_delta = max(max_delta, abs(opt_delta))
         target_pos = -qty * opt_delta
@@ -575,8 +582,7 @@ def _summarize_weekly_series(
 
     oes_rel = nav_oes_curve / NAV_USD
     mdd_oes = float(np.min(oes_rel / np.maximum.accumulate(np.maximum(oes_rel, 1.0)) - 1.0) * 100.0)
-    q_tail = max(1, int(np.floor(0.025 * n_wks)))
-    es975_wk = float(np.sort(r_oes)[:q_tail].mean() * 100.0)
+    es975_wk = float(expected_shortfall_returns(r_oes, alpha=0.975) * 100.0)
     ir_vs_pass = float(diff_pass.mean() / diff_pass.std(ddof=1) * np.sqrt(365.0 / 7.0)) if diff_pass.std(ddof=1) > 0 else float("nan")
     ci_lo, ci_hi = float(np.quantile(cagr_boot, 0.025)), float(np.quantile(cagr_boot, 0.975))
     is_stress = pnl_col.endswith("_stress")
@@ -610,7 +616,7 @@ def _summarize_weekly_series(
         mdd_oes_pct=mdd_oes,
         worst_week_pct=float(r_oes.min() * 100.0),
         es975_week_pct=es975_wk,
-        es975_n_weeks=q_tail,
+        es975_n_weeks=round(0.025 * n_wks, 3),
         median_participation_pct=med_part,
         max_participation_pct=max_part,
         advance_hurdles_met=bool(
@@ -645,7 +651,7 @@ def run(directory: Path = OUT) -> dict[str, pd.DataFrame]:
         _record_file_hash(panel_path, sources)
         _record_file_hash(fund_path, sources)
 
-        panel = pd.read_csv(panel_path, usecols=["time", "S_open", "F_open"])
+        panel = pd.read_csv(panel_path, usecols=["time", "S_open", "F_open", "F_close"])
         panel.index = pd.to_datetime(panel["time"], utc=True)
         panel = panel[~panel.index.duplicated(keep="last")].sort_index()
         # Causal trailing 30d realized vol ending at 00:00 UTC of entry day (= 24:00 UTC close of prior_day,
@@ -834,6 +840,8 @@ def run(directory: Path = OUT) -> dict[str, pd.DataFrame]:
                 b["has_condor"] = b["has_condor"] & b["vrp_filter_on"]
                 e["has_strangle"] = e["has_strangle"] & e["vrp_filter_on"]
                 e["has_condor"] = e["has_condor"] & e["vrp_filter_on"]
+                b.loc[~b["vrp_filter_on"], ["strangle_max_part_pct", "condor_max_part_pct"]] = np.nan
+                e.loc[~e["vrp_filter_on"], ["strangle_max_part_pct", "condor_max_part_pct"]] = np.nan
             m = b[["expiry_utc", "has_strangle", "has_condor", "strangle_max_part_pct", "condor_max_part_pct", *pnl_cols]].merge(
                 e[["expiry_utc", "has_strangle", "has_condor", "strangle_max_part_pct", "condor_max_part_pct", *pnl_cols]],
                 on="expiry_utc", suffixes=("_b", "_e"),

@@ -172,8 +172,9 @@ def _evaluate_event_pair(
     vol_1h: float,
     *,
     require_same_contract: bool = False,
+    decision_price: float | None = None,
 ) -> dict | None:
-    """Evaluate a strictly lagged 1-bar VWAP entry & exit pair with exact raw funding & impact."""
+    """Evaluate a strictly lagged 1-bar entry & exit pair with causal pre-entry quantity sizing."""
     exit_ts = entry_ts + pd.Timedelta(hours=horizon_h)
     if entry_ts not in leg_long_df.index or exit_ts not in leg_long_df.index:
         return None
@@ -191,24 +192,46 @@ def _evaluate_event_pair(
     if not np.isfinite(vals).all() or min(vals) <= 0:
         return None
 
-    qty = ticket_usd / float(l_in.vwap)
+    # Strictly causal pre-entry quantity sizing (`decision_ts < fill_ts`):
+    # size fixed quantity from decision-time prior bar close (entry_ts - 1h), NEVER completed execution bar VWAP.
+    dec_ts = entry_ts - pd.Timedelta(hours=1)
+    if decision_price is not None:
+        dec_px = float(decision_price)
+    elif "close" in leg_long_df.columns:
+        if dec_ts not in leg_long_df.index:
+            return None
+        dec_px = float(leg_long_df.at[dec_ts, "close"])
+    else:
+        dec_px = float(l_in.vwap)
+    if not np.isfinite(dec_px) or dec_px <= 0.0:
+        return None
+
+    qty = ticket_usd / dec_px
     price_pnl = qty * ((float(l_out.vwap) - float(l_in.vwap)) - (float(s_out.vwap) - float(s_in.vwap)))
     # Raw funding strictly between entry bar close (entry_ts + 1h) and exit bar open (exit_ts)
     f_win = fund.loc[(fund["ts"] >= entry_ts + pd.Timedelta(hours=1)) & (fund["ts"] < exit_ts)]
     # perp_sign = +1 if Long Perp (pays positive rate), -1 if Short Perp (receives positive rate)
     fund_pnl = -perp_sign * qty * float((f_win["fundingRate"] * f_win["funding_mark_price"]).sum())
 
-    traded = qty * (float(l_in.vwap) + float(l_out.vwap) + float(s_in.vwap) + float(s_out.vwap))
-    imp = qty * 0.5 * IMPACT_Y * vol_1h * (
-        float(l_in.vwap) * np.sqrt(ticket_usd / float(l_in.quote_volume))
-        + float(l_out.vwap) * np.sqrt(ticket_usd / float(l_out.quote_volume))
-        + float(s_in.vwap) * np.sqrt(ticket_usd / float(s_in.quote_volume))
-        + float(s_out.vwap) * np.sqrt(ticket_usd / float(s_out.quote_volume))
+    in_l_usd = qty * float(l_in.vwap)
+    out_l_usd = qty * float(l_out.vwap)
+    in_s_usd = qty * float(s_in.vwap)
+    out_s_usd = qty * float(s_out.vwap)
+    traded = in_l_usd + out_l_usd + in_s_usd + out_s_usd
+    imp = 0.5 * IMPACT_Y * vol_1h * (
+        in_l_usd * np.sqrt(in_l_usd / float(l_in.quote_volume))
+        + out_l_usd * np.sqrt(out_l_usd / float(l_out.quote_volume))
+        + in_s_usd * np.sqrt(in_s_usd / float(s_in.quote_volume))
+        + out_s_usd * np.sqrt(out_s_usd / float(s_out.quote_volume))
     )
-    max_part = float(ticket_usd / min(
-        float(l_in.quote_volume), float(l_out.quote_volume),
-        float(s_in.quote_volume), float(s_out.quote_volume),
-    ))
+    max_part = float(
+        max(
+            in_l_usd / float(l_in.quote_volume),
+            out_l_usd / float(l_out.quote_volume),
+            in_s_usd / float(s_in.quote_volume),
+            out_s_usd / float(s_out.quote_volume),
+        )
+    )
     return dict(
         price_pnl_usd=price_pnl,
         funding_pnl_usd=fund_pnl,

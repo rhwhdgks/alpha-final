@@ -1,6 +1,6 @@
 # 검증 · 회계 · 방법론 감사 및 수정 기록 (`verification_audit_log.md`)
 
-> 최종 갱신: `2026-12-12` · 대상 모듈: `strategies/common_capital.py`, `experiments/crypto_dynamic_collateral.py`, `experiments/crypto_conference_validation.py`, `strategies/carry_sim.py`, `strategies/equity_carry_sim.py`, `tests/test_crypto_dynamic_collateral.py`, `tests/test_common_capital.py`
+> 최종 갱신: `2026-12-24` · 대상 모듈: `strategies/common_capital.py`, `experiments/*`, `collateral/*`, `evaluation.py`, `tests/`
 > §1–3은 12월 5일의 감사 기록(당시 34개 테스트 통과)이다. 12월 6일 원장 변경과 재실행 범위는 §4에 기록했다.
 
 본 문서는 `VolOnly / VolCap4` 동적 레버리지, 두-계정 거래소 현금 버퍼 프론티어, 청산 사건 원장 및 현물 매각 지연 민감도를 구현·검증하는 과정에서 식별된 **코드·회계·통계 P0/P1 결함**과 **수정·회귀 테스트 결과**, 그리고 **보고 가능 주장 범위(Claim Guardrails)**를 기록한다.
@@ -504,9 +504,9 @@ Python 3.12, pandas 2.3.3, NumPy 2.5.5에서 전체 111개 테스트가 통과�
 
 기존 7일 이동평균 OU의 기계적 자기상관($\rho(1)=20/21$) 문제를 해결하고, 전체 탐색 전략군에 대한 다중검정·타이밍 공분산·사전 동일 익스포저 대조군을 통합 검증했다. [수치해](../src/finda_perp/strategies/ar1_switching.py) · [실행 코드](../src/finda_perp/experiments/carry_theory_audit.py) · [테스트](../tests/test_carry_theory_audit.py)
 
-- **사전 손익분기 허들($f^*$)과 8시간 `AR(1)` 반감기**. 현물 매수·선물 매도 비중 $q$, 국채토큰 수익률 $r$, 수탁비 $c=0.25\%$, 현금 $b=5\%$, 명목액 기준 거래비용 $k$에서 $f^* = (r-c) + k + (br+(1-b)c)/q$를 유도했다. 실제 비중첩 8시간 정산 펀딩에 `AR(1)`을 적합하면 본표본 반감기는 BTC `0.66일`($\phi=0.703, \mu=5.43\%$), ETH `0.67일`($\phi=0.710, \mu=5.34\%$), SOL·XRP·DOGE `0.46~0.60일`에 불과해, 단기 펀딩 스파이크만으로는 왕복 거래비용과 준비비용(`0.53%p/년`)을 회수하기 어렵다.
+- **사후 손익분기 진단 허들($f^*$)과 8시간 `AR(1)` 반감기**. 현물 매수·선물 매도 비중 $q$, 국채토큰 수익률 $r$, 수탁비 $c=0.25\%$, 현금 $b=5\%$, 명목액 기준 거래비용 $k$에서 $f^* = (r-c) + k + (br+(1-b)c)/q$를 유도했다. 실제 비중첩 8시간 정산 펀딩에 `AR(1)`을 적합하면 본표본 반감기는 BTC `0.66일`($\phi=0.703, \mu=5.43\%$), ETH `0.67일`($\phi=0.710, \mu=5.34\%$), SOL·XRP·DOGE `0.46~0.60일`에 불과해, 단기 펀딩 스파이크만으로는 왕복 거래비용과 대기 준비비용(`0.42%p/년`, 464일 누적 `0.53%p`)을 회수하기 어렵다.
 - **비중첩 8시간 `AR(1)` Bellman (단일 이론 주모형)**. 매월 1일 직전 365일(Stress 180일) 확장창 `AR(1)`을 적합하고 01·09·17시 UTC에 `G(x) = h(x) + E[clip(G(x'), -c, c)]` 경계를 계산해 동일 원장에서 재현했다. 본표본 `BTC·ETH`는 연 **4.10%**(`Passive 3.99%` 대비 `+0.11%p`, 청산 `0`건, 거래비용 `0.15%`, 2회 진입 후 표본 말까지 보유)로 가장 높았으나 통계적으로 유의하지 않았고(`HAC t_14 = +0.48`, `p = 0.316`, 원형 30일 블록 CI `[−0.45, +0.73]%p`), 5종은 `3.92%`(`−0.07%p`), Stress 5종은 `4.87%`(`+2.25%p`, `MDD −7.98%`)였다.
-- **타이밍 공분산 분해 (`E[q_pre * f]`)**. 정산 직전 노출 $q_{\text{pre}}$ 기준, Stress에서 무신호 상시캐리는 `Cov = −0.49%p`(총 `−1.53%p`)인 반면 `OU`는 **`Cov = +2.81%p`**(전체 타이밍 `+2.86%p`, 수취 펀딩 `14.43%` vs 비용 포함 $f^* = 6.08\%$)를 기록했다. 본표본 `OU`도 `Cov = +1.02%p`로 비용 포함 $f^*$ (`6.77%`)를 넘긴 `7.65%`를 수취했으나 현선물 베이시스 손실·청산 1건·담보 마찰로 최종 `−0.36%p`였다.
+- **타이밍 공분산 분해 (`E[q_pre * f]`)**. 정산 직전 노출 $q_{\text{pre}}$ 기준, Stress에서 무신호 상시캐리는 `Cov = −0.49%p`(전체 타이밍 `total_timing_pp = −0.94%p`, 종목배분·시점 잔차 `−0.45%p`; 패시브 대비 CAGR 차이는 `−1.53%p`)인 반면 `OU`는 **`Cov = +2.81%p`**(전체 타이밍 `+2.86%p`, 종목배분·시점 잔차 `+0.05%p`, 수취 펀딩 `14.43%` vs 비용 포함 $f^* = 6.08\%$)를 기록했다. 본표본 `OU`도 `Cov = +1.02%p`(전체 타이밍 `+1.29%p`, 잔차 `+0.28%p`)로 비용 포함 $f^*$ (`6.77%`)를 넘긴 `7.65%`를 수취했으나 현선물 베이시스 손실·청산 1건·담보 마찰로 최종 `−0.36%p`였다.
 - **위험관리 대조군 (`equal_exposure_controls.csv`)**. Stress에서 `OU Dynamic`은 `Fixed 4x` 대비 **`+3.50%p` `[+0.83, +6.80]`**, 청산일 `1 vs 25`, `ES 97.5% +0.493%` `[+0.176, +0.832]` 유의 개선(`He`도 `+3.23%p`, `ES +0.434%`). 반면 본표본에서 Stress 실현 배율을 고정한 `PriorWin_Fixed (2.57x)`는 `4.21%`(청산 1일)로 `OU Dynamic (3.63%)`와 유의한 차이가 없었다(`−0.57%p`, `[−2.30, +0.57]`). 동적 제어는 평시 수익 극대화가 아닌 위기장 꼬리위험 보험으로 식별된다.
 - **다중검정 (`Hansen SPA` · `WRC`, 6개 전략 동시)**. `OU, Zero, He, SimpleCarry, AR1_Bellman_5coin, AR1_Bellman_BTCETH` 6종 동시 검정 결과, Stress vs Passive **`SPA_c p = 0.0120`**(`p_l = 0.0120`, `p_u = 0.0120`, `WRC p = 0.1402`), Main vs Passive **`SPA_c p = 0.5892`**(`p_l = 0.4392`, `p_u = 0.6206`, `WRC p = 0.7074`). vs 기존 OU는 양 구간 모두 비유의(`Stress 1.0000`, `Main 0.2894`).
 
@@ -521,7 +521,7 @@ Python 3.12, pandas 2.3.3, NumPy 2.5.5에서 전체 111개 테스트가 통과�
   - **Stress ETH (12분기)**: 기본 `+$38,146`, 스트레스 `+$21,812` (`5/12`승, 최대승 제외 `−$31,217`, 참여율 `6.94%`).
   - **Main BTC (10분기)**: 기본 `+$18,630`, 스트레스 `+$5,357` (`4/10`승, 최대승 제외 `−$36,367`, 참여율 `9.05%`).
   - **Main ETH (10분기)**: 기본 `+$28,468`, 스트레스 `+$15,215` (`5/10`승, 최대승 제외 `−$24,653`, 참여율 `15.79%`).
-  - **해석 및 한계**: 4개 셀 전부 양수이나, 본표본 성과는 `240628` 단일 분기(`short_dated_long_perp`, `BTC +$41.7K`, `ETH +$39.9K`)에 집중됐고 나머지 9개 `long_dated_short_perp` 분기는 만기 베이시스(`152bp`)가 실현 펀딩(`140bp`)보다 높아 음수(`BTC −$36.4K`, `ETH −$24.7K`)였다. 본표본 BTC+ETH 합산 스트레스 수익(`+$20.6K`/2.5년, 연 ~8bp/NAV)은 단독으로 OES 준비비용(`53bp/년`)을 넘기지 못하며 `2026`년 BTC 분기물 거래량(`$7.6~15.9M/일`)이 용량 상한을 제약한다.
+  - **해석 및 한계**: 4개 셀 전부 양수이나, 본표본 성과는 `240628` 단일 분기(`short_dated_long_perp`, `BTC +$41.7K`, `ETH +$39.9K`)에 집중됐고 나머지 9개 `long_dated_short_perp` 분기는 만기 베이시스(`152bp`)가 실현 펀딩(`140bp`)보다 높아 음수(`BTC −$36.4K`, `ETH −$24.7K`)였다. 본표본 BTC+ETH 합산 스트레스 수익(`+$20.6K`/2.5년, 연 ~8bp/NAV)은 단독으로 OES 대기 준비비용(`41.6bp/년`, 464일 누적 `53.3bp`)을 넘기지 못하며 `2026`년 BTC 분기물 거래량(`$7.6~15.9M/일`)이 용량 상한을 제약한다.
 - **B1b 캘린더 롤오버 (`T-7d → T-1d`, 30일 720시간 중앙값 기준)**: `$100만` 기준 전 구간 10거래 중 스트레스 승 **0건**(`Main BTC −$24,334`, `Stress BTC −$34,538`, 참여율 `21~36%`)으로 완전 기각.
 
 <a id="oi-dislocation"></a>
@@ -593,8 +593,8 @@ Python 3.12, pandas 2.3.3, NumPy 2.5.5에서 전체 111개 테스트가 통과�
 - **계좌 규모별 적격성 (`$10만 / $100만 / $200만 / $1,000만`)**: 거래소 내부 레일(`USDT/USDC 0%`, `BFUSD`, `RWUSD`, `LDUSDT`, CVR `99.9%`)은 `$0` 티켓으로 진입 가능하나 거래소 대차대조표 신용위험을 부담하며 공개 비인증 과거 이율(`rateHistory`)이 부재하므로 단일 시점 APR을 과거로 외삽하지 않고 연속 연율화 스프레드 시나리오로만 평가했다. `USYC`는 Circle 직접 최소 가입 `$10만`(비미국 Reg S 기관 KYC·일 `$100만` 합산 무료 환매·시간외 선도 가격)으로 `$10만` 계좌에 `5%` 현금을 두면 `$9.5만 < $10만` 경계에 걸리며, 통상 OES 수탁(Ceffu/Copper)은 `$100만+`, `BUIDL`은 `$500만` 이상에서 적격이다. 연간 고정 수탁비 `\$2.5만`을 `25bp` 이내로 유지하려면 최소 AUM `\$1,000만`(`\$1.2만` @ `50bp`는 `\$240만`)이 필요하다.
 - **수탁비·거래소 내부 스프레드 민감도 및 손익분기 거래소 부도확률 ($p^*$, $\lambda^*$)**:
   - `USYC_Published`(464일, 단순 보유 `3.376%`) OU 원장에서 OES 수탁비 `0/10/25/50bp`는 연복리 `3.016% / 2.957% / 2.868% / 2.720%`로 전 구간 단순 보유 미달.
-  - 거래소 내부 수익증거금(`h=0.1%`, `buffer=0%`, 24/7 내부 담보, 연속 연율 기준 signed spread 적용)은 `USYC` 대비 `-100 / -50 / 0 / +50 / +100 / +150bp`에서 **`2.642% / 2.957% / 3.272% / 3.586% / 3.900% / 4.214%`**(`+50bp`당 정확히 `+0.314%p` 선형 증가)를 기록했다.
-  - 동일 총수익(`spread=0bp`)에서도 `0%` 현금·`0.1%` 헤어컷·`0bp` 수탁비 덕분에 `USYC OES 25bp` 대비 **`+40.4bp/yr`**(`OES 0bp` 대비 `+25.6bp/yr`) 우위가 생기며, 잔여 OES 손실($L_O \in \{0\%, 10\%\}$)을 허용한 정확 손익분기 연 부도확률 $p^* = \Delta R / (\Delta R + L_N - L_O)$은 **`0.503% ~ 1.000%`**(`ΔLGD = 40~80%p`)다. 거래소 내부 수익이 `+50bp` 높으면 `p* = 0.89% ~ 1.77%`, `+100bp` 높으면 `1.27% ~ 2.52%`로 상승한다. 반대로 거래소 내부 수익이 `−50bp` 이하로 압축되면 `OES 0bp`가 즉시 우월(`oes_dominates`)하다.
+  - 거래소 내부 수익증거금(`h=0.1%`, `buffer=0%`, 24/7 내부 담보, 연속 연율 기준 signed spread 적용)은 `USYC` 대비 `-100 / -50 / 0 / +50 / +100 / +150bp`에서 **`2.647% / 2.962% / 3.276% / 3.591% / 3.905% / 4.218%`**(`+50bp`당 정확히 `+0.314%p` 선형 증가)를 기록했다.
+  - 동일 총수익(`spread=0bp`)에서도 `0%` 현금·`0.1%` 헤어컷·`0bp` 수탁비 덕분에 `USYC OES 25bp` 대비 **`+40.9bp/yr`**(`OES 0bp` 대비 `+26.0bp/yr`) 우위가 생기며, 잔여 OES 손실($L_O \in \{0\%, 10\%\}$)을 허용한 정확 손익분기 연 부도확률 $p^* = \Delta R / (\Delta R + L_N - L_O)$은 **`0.508% ~ 1.011%`**(`ΔLGD = 40~80%p`)다. 거래소 내부 수익이 `+50bp` 높으면 `p* = 0.90% ~ 1.78%`, `+100bp` 높으면 `1.28% ~ 2.53%`로 상승한다. 반대로 거래소 내부 수익이 `−50bp` 이하로 압축되면 `OES 0bp`가 즉시 우월(`oes_dominates`)하다.
 - **Aave Horizon `USYC` 초기 공급 한도 감사 (`M4` 경량)**: `2025-09-12` Aave Horizon 거버넌스 보고의 `USYC` 초기 공급 한도 **`$1,130만`**(토큰 수량 한도의 USD 환산치)과 `2025-12-12` 리스크 파라미터 업데이트(LTV `88~90%` / LT `90~92%`)를 시점 분리해 대조했다. `3x` 루핑의 내재 LTV(`66.67%`)는 12월 LTV 한도 이내이지만, 초기 공급 한도 `$1,130만` 기준 **`3x` 루핑 최대 초기 NAV는 100% 단독 점유 시 `$376.7만`, 50% 점유 상한 시 `$188.3만`, 25% 점유 상한 시 `$94.2만`**으로 `$500만`·`$1,000만` `3x` 루핑(`$1,500만`·`$3,000만` 공급 필요 = 한도의 `132.7%`·`265.5%`)은 상장 초기 한도 내에서 구조적으로 불가능했음을 확인했다.
 
 <a id="regime-switching-protocol"></a>
@@ -604,3 +604,23 @@ Python 3.12, pandas 2.3.3, NumPy 2.5.5에서 전체 111개 테스트가 통과�
 이미 열람한 `2021~2026` 과거 표본의 데이터 스누핑을 원천 차단하기 위해, `100% USYC Passive ↔ Waiting OES ↔ Active OU Carry` 3상태 전환 규칙을 전향 전용(`PROSPECTIVE_ONLY = True`, 시작일 `2026-12-24 UTC`)으로만 [프로토콜 모듈](../src/finda_perp/experiments/regime_switching_protocol.py)에 사전 동결했다. 직전 30일 완료 펀딩, 전일 `USYC` 금리 및 전일 포지션 스냅샷(`shift(1)`)만 사용해 `+200bp` 7일 연속 확인 진입 / `+50bp` 14일 연속 확인 해제(포지션 보유 중 해제 금지) + Fedwire 결제 지연을 강제하며, 준비비용은 `WAITING_OES`·`ACTIVE_OU_CARRY` 상태에서만 계상해 이중 차감을 제거했다.
 
 - **전체 회귀 검증**: 독립 코드·회계 감사 지적 사항(USYC 주말 오라클 vs 균등발생 분리, 스윕 전 현금 기준 총·순 포기이자 분리, ExchangeNative 연속 연율 음수 스프레드 보정, M2 전일 포지션 지연 및 연속 일력 강제, 경계 주말 Fedwire 달력 패딩, `MBB30` 명칭 및 고정 꼬리질량 `ES 97.5%`, Aave Horizon 9월 한도·12월 LTV 시점 분리)을 전량 반영하고 신규 회귀 테스트 9건을 추가해 저장소 전체 **240개 테스트 통과**.
+
+<a id="codebase-audit-hardening"></a>
+
+## 42. 2026-12-24 전 코드베이스 통합 감사 및 하드닝 (`fix/codebase-audit-hardening`)
+
+팀원 브랜치 병합 및 학술 발표를 앞두고 저장소 전체(77개 Python 모듈, 24,497줄)에 대해 핵심 공유 원장·실험 파이프라인·통계 일관성 전수 감사를 수행하고 확인된 결함을 일괄 수정했다.
+
+- **공유 원장 및 팀원 호환 인프라 수정**:
+  - `common_capital.py`: 주문 원장에 `bar_open_ts`, `phase`, `is_equity` 및 장부 `margin_mark`, `mmr_req` 열 추가. `mark_open` 생략 시 종가 대체 대신 직전 봉 마크 인과 대체, `decision_spot`/`perp`/`mark` 필드별 독립 지연, `enter`/`exit`/`trade`/`rebalance`의 `NaN` 및 비불리언 거부, `funding_events` 유한성·총액 대사, 종목별 `terminal_close_valid` 검사, 비유한 `NAV` 즉시 실패 강제.
+  - `common_capital_exit_hysteresis.py` · `common_capital_capacity_audit.py` · `common_capital_execution_audit.py` · `common_capital_liquidity_cap.py` · `common_capital_carry.py`: 봉중 청산(`bar_end - 1ms`), `offset > 0` 펀딩 청산, 시가 갭 청산, `emergency_deleverage`, 말일 크립토 `unwind` 및 비기본 주식 종목(`SOXL`)을 정확히 처리하도록 `_funding_and_entry_diagnostics`, `_window_orders`, `_traded_notional` 전면 교정. 무거래 `0/0` 나눗셈 및 `margin_yield != 0` 분해 차단 추가.
+  - `notebooks/01~04`: 팀원 샌드박스(`03`)의 임시 `(fill_ts - 1ns)` 보정 및 `except AssertionError: nan` 은폐 제거, 동일주문 이자가산 vs 실제 OES 원장 열 분리, `01` 무이자 0나눗셈 가드, 아카이브 범위 안내 추가.
+- **PR #2 · #3 · #6 계산·통계 정밀화 및 재실행 검증**:
+  - `ar1_switching.py`: 직전 간격(`dt_prev`)과 현재 간격(`dt_h`) 양쪽 모두 `[7.9, 8.1]`시간 검증을 추가해 2022-11-18 SOL 2시간 펀딩률 혼입 제거(재실행 후 5종 Bellman·6종 SPA 결론 불변: Stress `p=0.0120`, Main `p=0.5892`).
+  - `carry_theory_audit.py`: 타이밍 분해에 `cross_section_and_offset_residual_pp` 항을 명시해 `static + time_cov + residual == actual_funding_nav_pp` 항등식 보존 및 `circular_block_bootstrap` 정확한 고정 2.5% 꼬리질량 ES97.5 적용.
+  - `oi_dislocation.py` & `perp_dated_rv_protocol.py`: OI 이벤트 수량을 체결봉 완료 `vwap`이 아닌 직전 종가(`entry_ts - 1h`)로 사전 확정(재실행 후 0/32 전 조합 기각 불변); 분기물 VWAP vs 캐시 패널 OHLC4 근사 명세 정합화.
+  - `deribit_vrp.py`: 일별 델타헤지 관측을 `d_ts - 1h` 완료 종가(`F_close`)로 분리(`decision_ts < fill_ts`), 50/50 필터 탈락 자산의 참여율 누출 제거(스트랭글 `933% → 549%`, 콘도르 `3,640% → 1,702%`), 고정 꼬리질량 `ES97.5` 적용(재실행 후 0/108 전 조합 기각 불변).
+  - `optimal_buffer_protocol.py` · `optimal_buffer_study.py` · `collateral_rails_comparison.py` · `regime_switching_protocol.py`: `DTB3-20bp` 명세 정합화, `usyc_uniform_accrual_hourly` 첫 보고 경계 누적수익 정확 보존(`4.3117%` / `3.376%` 완전 일치), `Dynamic_Q99_FixedFWBuf` 순수 24/7 결제 분리 대조 및 패딩 일력 통일, `PROSPECTIVE_ONLY` 전향 시작일 이전 상태전환 차단 및 UTC 자정 강제.
+- **레거시·공통 유틸리티 하드닝**:
+  - `evaluation.py`(`expected_shortfall_returns` 공통화, `shortfall_mcnemar_fisher` NaN 차단), `collateral/calendar.py`(T+0 과거 정산·음수 지연 차단), `collateral/buffer.py`(`NaN → inf` 차단), `collateral/token_reports.py`(필터 전 `NaT` 차단), `collateral/ledger.py`(날짜 정렬·실시간 NAV 달러 환산·비용 후 비중 `<= 1.0` 보존), `strategies/crowding.py`(`quantile <= 0.5`), `strategies/carry_sim.py`(반올림 전 원시 NAV 차분), `strategies/equity_carry_sim.py`(NYSE 달력 기반 동적 버퍼), `experiments/equity_crowding_backtest.py`(미래 `entry_open.notna()` 제거, 무포지션일 회전율 보존, 가격 드리프트 전용·세후 분모·진정 편상관·정확 ES95), `data_sources/binance_tradfi.py`(재시도 소진 예외 전파, `fill_delay_hours > 0`), `data_sources/binance_crypto.py`(종료월 연동 펀딩 수집, H.15 익영업일 `16:15 ET` DTB3).
+- **전체 회귀 검증**: 신규 회귀 테스트 8건을 포함한 [test_codebase_audit_hardening.py](../tests/test_codebase_audit_hardening.py)를 추가해 저장소 전체 **248개 테스트 통과**.

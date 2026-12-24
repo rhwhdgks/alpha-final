@@ -36,10 +36,12 @@ Two distinct strategies share the same frozen quarterly delivery dataset:
      where `edge_hurdle = roundtrip_fee + roundtrip_impact + 0.0005` (5 bp safety
      margin; no optimization on returns).
    - Execution: 24-hour equal-slice TWAP entry (`15:00 UTC` for 24 consecutive
-     1h bars using bar VWAP `quote_volume / volume`) and 24-hour equal-slice
-     TWAP exit (`T - 48h` through `T - 24h`, avoiding final delivery-hour
-     settlement auction mechanics). Missing bar in execution window invalidates
-     that trade (never impute fills).
+     1h bars) and 24-hour equal-slice TWAP exit (`T - 48h` through `T - 24h`,
+     avoiding final delivery-hour settlement auction mechanics). Quarterly
+     delivery bars use exact `quote_volume / volume` VWAP from Binance Vision
+     1h archives; cached perpetual bars (which store `quote_volume` without base
+     `volume`) use `OHLC4 = (O+H+L+C)/4` proxy. Missing bar in execution window
+     invalidates that trade (never impute fills).
    - Costs:
      - Base fee: `1.8 bp` per leg per side (`7.2 bp` round-trip across 2 legs).
      - Stress fee: `5.0 bp` per leg per side (`20.0 bp` round-trip across 2 legs).

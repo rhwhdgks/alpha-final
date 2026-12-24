@@ -1,11 +1,11 @@
-"""M3 Optimal Cash Buffer Study on the OU Common-Capital Crypto Ledger.
+"""M3 Cash Buffer Study on the OU Common-Capital Crypto Ledger.
 
-Evaluates the frozen pre-registered protocol (`optimal_buffer_protocol.py`) across:
-  - Stress (2021-04-01 .. 2024-03-31, DTB3 - 15bp)
-  - Main (2024-04-01 .. 2026-10-31, DTB3 - 15bp)
+Evaluates the frozen protocol (`optimal_buffer_protocol.py`) across:
+  - Stress (2021-04-01 .. 2024-03-31, DTB3 - 20bp matching crypto_dynamic_collateral.py)
+  - Main (2024-04-01 .. 2026-10-31, DTB3 - 20bp matching crypto_dynamic_collateral.py)
   - USYC_Published (2025-07-25 .. 2026-10-31, 464d exact Ethereum USYC oracle NAV)
   - USYC_Published_UniformAccrual (464d USYC continuous-accrual economic sensitivity,
-    eliminating Monday lump-sum weekend-sweep oracle-timing artifacts)
+    eliminating Monday lump-sum weekend-sweep oracle-timing artifacts with exact NAV conservation)
 
 Policies compared under Official Fedwire transfer constraints:
   - Static grid: 0.0%, 2.0%, 5.0% (baseline), 7.5%, 10.0%
@@ -413,6 +413,7 @@ def run(directory: Path = DIRECTORY) -> dict[str, pd.DataFrame]:
 
         # 6. Cash-Arrival Sensitivity: Instant 24/7 USDC Pool (wire_open = True always, fixed leverage schedule)
         if window_name != "USYC_Published_UniformAccrual":
+            wire_24x7_ext = pd.Series(True, index=wire_ext.index, dtype=bool)
             for b in (0.00, 0.02, 0.05):
                 label = f"Static_{b * 100:.1f}%"
                 bk_i, ords_i = _run_ou_ledger(panels, token_h, wire_24x7, buffer=b, custody_h=custody_h)
@@ -422,7 +423,28 @@ def run(directory: Path = DIRECTORY) -> dict[str, pd.DataFrame]:
                         bk_i, ords_i, token_h, custody_h, passive_cagr, window_name, "instant_24x7_pool", label, b * 100.0
                     )
                 )
-            dyn_buf_24x7 = compute_causal_dynamic_buffer(mark_close_frame, wire_24x7, clock, DYNAMIC_BUFFER_SPEC)
+            # (a) Pure settlement-availability effect: hold Fedwire dynamic buffer schedule fixed
+            bk_di_fixed, ords_di_fixed = _run_ou_ledger(
+                panels, token_h, wire_24x7, buffer_series=dyn_buf_fw, custody_h=custody_h
+            )
+            liq_rows.extend(
+                _extract_liquidation_rows(ords_di_fixed, window_name, "instant_24x7_pool", "Dynamic_Q99_FixedFWBuf")
+            )
+            arrival_rows.append(
+                _summarize_buffer_run(
+                    bk_di_fixed,
+                    ords_di_fixed,
+                    token_h,
+                    custody_h,
+                    passive_cagr,
+                    window_name,
+                    "instant_24x7_pool",
+                    "Dynamic_Q99_FixedFWBuf",
+                    float(dyn_buf_fw.mean() * 100.0),
+                )
+            )
+            # (b) Re-sized 24/7 dynamic buffer on identically padded full-history wire calendar
+            dyn_buf_24x7 = compute_causal_dynamic_buffer(mark_close_frame, wire_24x7_ext, clock, DYNAMIC_BUFFER_SPEC)
             bk_di, ords_di = _run_ou_ledger(
                 panels, token_h, wire_24x7, buffer_series=dyn_buf_24x7, custody_h=custody_h
             )
@@ -453,11 +475,15 @@ def run(directory: Path = DIRECTORY) -> dict[str, pd.DataFrame]:
     fw_cagr_map = summary_df.set_index(["window", "policy"])["oes_cagr_pct"].to_dict()
     fw_sf_map = summary_df.set_index(["window", "policy"])["shortfall_episodes"].to_dict()
     arrival_df["vs_fedwire_cagr_pp"] = [
-        round(r["oes_cagr_pct"] - fw_cagr_map[(r["window"], r["policy"])], 3)
+        round(
+            r["oes_cagr_pct"]
+            - fw_cagr_map[(r["window"], "Dynamic_Q99" if r["policy"] == "Dynamic_Q99_FixedFWBuf" else r["policy"])],
+            3,
+        )
         for _, r in arrival_df.iterrows()
     ]
     arrival_df["fedwire_shortfall_episodes"] = [
-        int(fw_sf_map[(r["window"], r["policy"])])
+        int(fw_sf_map[(r["window"], "Dynamic_Q99" if r["policy"] == "Dynamic_Q99_FixedFWBuf" else r["policy"])])
         for _, r in arrival_df.iterrows()
     ]
 

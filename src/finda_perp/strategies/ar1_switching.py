@@ -56,7 +56,17 @@ def fit_expanding_ar1_monthly(
     ts = ts[order]
     f = f[order]
     dt_h = np.asarray((ts[1:] - ts[:-1]) / pd.Timedelta(hours=1), dtype=float)
-    valid_pair = (dt_h >= 7.9) & (dt_h <= 8.1) & np.isfinite(f[:-1]) & np.isfinite(f[1:])
+    # Require BOTH the interval ending at ts[i-1] (so f[i-1] is an 8h funding rate, not a 2h/4h rate)
+    # AND the interval ts[i] - ts[i-1] (so f[i] is an 8h funding rate) to be in [7.9, 8.1] hours.
+    dt_prev = np.concatenate([[np.nan], dt_h[:-1]])
+    valid_pair = (
+        (dt_prev >= 7.9)
+        & (dt_prev <= 8.1)
+        & (dt_h >= 7.9)
+        & (dt_h <= 8.1)
+        & np.isfinite(f[:-1])
+        & np.isfinite(f[1:])
+    )
     pair_x = f[:-1][valid_pair]
     pair_y = f[1:][valid_pair]
     pair_ts = ts[1:][valid_pair]

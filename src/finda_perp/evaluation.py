@@ -82,12 +82,48 @@ def paired_block_bootstrap_diff(
     }
 
 
+def expected_shortfall_returns(returns: np.ndarray, alpha: float = 0.975) -> float:
+    """Exact fixed-tail-mass Expected Shortfall (mean of worst `1 - alpha` tail fraction).
+
+    Uses continuous linear interpolation of the fractional tail observation so ties at 0%
+    and small sample sizes (e.g. n=66 weeks) never distort tail mass. Returns a signed return
+    in raw decimal units (negative for losses).
+    """
+    if not (0.0 < alpha < 1.0):
+        raise ValueError("alpha must be strictly in (0, 1)")
+    arr = np.asarray(returns, dtype=float)
+    arr = arr[np.isfinite(arr)]
+    n = len(arr)
+    if n == 0:
+        return float("nan")
+    s = np.sort(arr)
+    tail_mass = (1.0 - alpha) * n
+    k_full = int(math.floor(tail_mass))
+    frac = tail_mass - k_full
+    if k_full <= 0:
+        return float(s[0])
+    if k_full >= n:
+        return float(s.mean())
+    weighted_sum = float(s[:k_full].sum()) + frac * float(s[k_full])
+    return float(weighted_sum / tail_mass)
+
+
 def shortfall_mcnemar_fisher(shortfall_baseline: np.ndarray, shortfall_policy: np.ndarray) -> dict:
     """Exact paired McNemar binomial test and Fisher exact test on binary shortfall arrays."""
-    s0 = np.asarray(shortfall_baseline, dtype=bool)
-    s1 = np.asarray(shortfall_policy, dtype=bool)
-    if len(s0) != len(s1) or len(s0) == 0:
+    raw0 = np.asarray(shortfall_baseline)
+    raw1 = np.asarray(shortfall_policy)
+    if len(raw0) != len(raw1) or len(raw0) == 0:
         raise ValueError("Arrays must have equal non-zero length")
+    # Reject NaN / non-binary values so NaN never silently casts to True under dtype=bool
+    for name, raw in (("shortfall_baseline", raw0), ("shortfall_policy", raw1)):
+        if raw.dtype == bool:
+            continue
+        if np.issubdtype(raw.dtype, np.floating) and not np.isfinite(raw).all():
+            raise ValueError(f"{name} contains NaN or non-finite values")
+        if not np.all(np.isin(raw, [True, False, 0, 1])):
+            raise ValueError(f"{name} must contain strictly boolean/binary values")
+    s0 = raw0.astype(bool)
+    s1 = raw1.astype(bool)
     n = len(s0)
     k0, k1 = int(s0.sum()), int(s1.sum())
     _, p_fisher = stats.fisher_exact([[k0, n - k0], [k1, n - k1]])

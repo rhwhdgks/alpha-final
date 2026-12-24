@@ -20,21 +20,23 @@ from finda_perp.experiments.equity_carry_overlay import invested_equity_symbols
 def _traded_notional(orders: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> float:
     """Measure trades booked after the starting NAV through the last close."""
     accepted = orders.loc[orders.kind.ne("rejected")].copy()
-    paired = accepted.kind.isin(["enter", "resize", "exit", "terminal"])
+    paired = accepted.kind.isin(["enter", "resize", "exit", "terminal", "emergency_deleverage"])
     if not (paired | accepted.kind.isin(["unwind", "liquidation"])).all():
         raise ValueError("Unknown order kind")
-    # A crypto open fill dated exactly at the start close occurs in the
-    # subsequent hourly ledger row. Equity auction and terminal fills occur
-    # at the end of their bar. A liquidation's timestamp can be a gap or the
-    # intrabar high; the boundary would need its specific phase in that case.
-    if (accepted.kind.eq("liquidation") & accepted.fill_ts.isin([start, end])).any():
-        raise ValueError("Liquidation at a measurement boundary requires its execution phase")
-    opening = ~accepted.symbol.isin(invested_equity_symbols()) & ~accepted.kind.isin(
-        ["terminal", "liquidation"]
-    )
-    include = ((accepted.fill_ts > start) | (opening & accepted.fill_ts.eq(start))) & (
-        (accepted.fill_ts < end) | (~opening & accepted.fill_ts.eq(end))
-    )
+    if "bar_open_ts" in accepted.columns and accepted["bar_open_ts"].notna().all():
+        bar_open = pd.to_datetime(accepted["bar_open_ts"], utc=True, format="ISO8601")
+        include = (bar_open >= start) & (bar_open < end)
+    else:
+        # Legacy 9-column fallback: a liquidation dated exactly on start/end boundary needs its phase.
+        fill_utc = pd.to_datetime(accepted["fill_ts"], utc=True, format="ISO8601")
+        if (accepted.kind.eq("liquidation") & fill_utc.isin([start, end])).any():
+            raise ValueError("Liquidation at a measurement boundary requires its execution phase")
+        opening = ~accepted.symbol.isin(invested_equity_symbols()) & ~accepted.kind.isin(
+            ["terminal", "liquidation"]
+        )
+        include = ((fill_utc > start) | (opening & fill_utc.eq(start))) & (
+            (fill_utc < end) | (~opening & fill_utc.eq(end))
+        )
     traded = accepted.loc[include]
     legs = pd.concat(
         [

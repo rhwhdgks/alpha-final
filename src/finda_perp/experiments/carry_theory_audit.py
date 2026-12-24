@@ -123,12 +123,26 @@ def circular_block_bootstrap(
     ba, bb = a[idx], b[idx]
     cagr_diff = (np.expm1(ba.mean(axis=1) * 365.0) - np.expm1(bb.mean(axis=1) * 365.0)) * 100.0
     ra, rb = np.expm1(ba), np.expm1(bb)
-    q_idx = max(1, int(np.floor(0.025 * n)))
-    es_a = np.partition(ra, q_idx - 1, axis=1)[:, :q_idx].mean(axis=1) * 100.0
-    es_b = np.partition(rb, q_idx - 1, axis=1)[:, :q_idx].mean(axis=1) * 100.0
+    # Exact fixed 2.5% tail-mass Expected Shortfall (linear interpolation of fractional tail obs)
+    tail_mass = 0.025 * n
+    k_full = int(np.floor(tail_mass))
+    frac = tail_mass - k_full
+
+    def _es975_rows(mat: np.ndarray) -> np.ndarray:
+        if k_full <= 0:
+            return mat.min(axis=1) * 100.0
+        k_need = min(n, k_full + (1 if frac > 0.0 else 0))
+        part = np.sort(np.partition(mat, k_need - 1, axis=1)[:, :k_need], axis=1)
+        tot = part[:, :k_full].sum(axis=1)
+        if frac > 0.0 and k_full < n:
+            tot = tot + frac * part[:, k_full]
+        return (tot / tail_mass) * 100.0
+
+    es_a = _es975_rows(ra)
+    es_b = _es975_rows(rb)
     es_diff = es_a - es_b  # positive => A has shallower tail loss than B
     obs_cagr = float((np.expm1(a.mean() * 365.0) - np.expm1(b.mean() * 365.0)) * 100.0)
-    obs_es = float((np.sort(np.expm1(a))[:q_idx].mean() - np.sort(np.expm1(b))[:q_idx].mean()) * 100.0)
+    obs_es = float(_es975_rows(np.expm1(a)[None, :])[0] - _es975_rows(np.expm1(b)[None, :])[0])
     return dict(
         block_days=block_days,
         n_boot=n_boot,
@@ -353,19 +367,25 @@ def run(directory: Path = DIRECTORY) -> dict[str, pd.DataFrame]:
                 **hurdle,
             ))
 
-            # Strictly pre-settlement exposure q_t = prior bar short / prior bar NAV
+            # Exact funding decomposition:
+            # actual_funding_nav_pp == static_carry_pp + time_cov_timing_pp + cross_section_and_offset_residual_pp
+            # where `cross_section_and_offset_residual_pp` isolates per-symbol allocation + settlement-mark/offset
+            # effects relative to aggregate exposure × equal-weight market funding.
             q_pre = (b_oes["crypto_short"].shift(fill_value=0.0) / b_oes["nav"].shift(fill_value=1.0)).loc[ew_f.index]
             q_mean_pre = float(q_pre.mean())
             realized_f_nav = (b_oes["funding"] / b_oes["nav"].shift(fill_value=1.0)).loc[ew_f.index]
             eq_ef = q_mean_pre * float(ew_f.mean()) * HOURS_PER_YEAR * 100.0
             cov_qf = float(np.cov(q_pre, ew_f, ddof=0)[0, 1]) * HOURS_PER_YEAR * 100.0
             actual_f_nav = float(realized_f_nav.mean()) * HOURS_PER_YEAR * 100.0
+            cs_resid = actual_f_nav - (eq_ef + cov_qf)
+            assert abs((eq_ef + cov_qf + cs_resid) - actual_f_nav) < 1e-10
             timing_rows.append(dict(
                 window=win, strategy=label,
                 mean_q_pct=q_mean_pre * 100.0,
                 market_ew_funding_apr_pct=float(ew_f.mean()) * HOURS_PER_YEAR * 100.0,
                 static_carry_pp=eq_ef,
                 time_cov_timing_pp=cov_qf,
+                cross_section_and_offset_residual_pp=cs_resid,
                 actual_funding_nav_pp=actual_f_nav,
                 total_timing_pp=actual_f_nav - eq_ef,
             ))

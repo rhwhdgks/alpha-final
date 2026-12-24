@@ -82,10 +82,12 @@ def evaluate_daily_regime_states(
         not isinstance(idx, pd.DatetimeIndex)
         or not len(idx)
         or idx.tz is None
+        or str(idx.tz) != "UTC"
         or not idx.is_unique
-        or not idx.equals(pd.date_range(idx[0], periods=len(idx), freq="D", tz=idx.tz))
+        or not (idx == idx.normalize()).all()
+        or not idx.equals(pd.date_range(idx[0], periods=len(idx), freq="D", tz="UTC"))
     ):
-        raise ValueError("Inputs must share a contiguous timezone-aware daily DatetimeIndex")
+        raise ValueError("Inputs must share a contiguous UTC midnight daily DatetimeIndex")
     if not idx.equals(daily_usyc_apr.index) or not idx.equals(fedwire_open_day.index):
         raise ValueError("All daily inputs must share an identical DatetimeIndex")
     if fedwire_open_day.isna().any():
@@ -119,10 +121,30 @@ def evaluate_daily_regime_states(
 
     rows = []
     for d in idx:
+        in_prosp = bool(d >= fwd_ts)
         fw_open = bool(fedwire_open_day.loc[d])
         open_pos = bool(has_open_lag.loc[d])
         sp = float(spread.loc[d]) if pd.notna(spread.loc[d]) else float("nan")
         switch_cost_today = 0.0
+
+        # Strictly enforce PROSPECTIVE_ONLY: pre-start history may warm up the 30-day rolling funding
+        # mean, but MUST NEVER execute state transitions, arm OES, or accrue switching/custody costs.
+        if PROSPECTIVE_ONLY and not in_prosp:
+            rows.append(
+                {
+                    "date_utc": d,
+                    "in_prospective_window": False,
+                    "prior_30d_spread_apr": sp,
+                    "fedwire_open": fw_open,
+                    "prior_day_open_position": open_pos,
+                    "state": MetaState.PASSIVE_USYC.value,
+                    "oes_custody_active": False,
+                    "oes_custody_fee_bp_day": 0.0,
+                    "switch_cost_bp_day": 0.0,
+                    "pending_target": "",
+                }
+            )
+            continue
 
         # Settle pending transfer if Fedwire is open and delay has elapsed
         if pending_target is not None and fw_open:
@@ -169,7 +191,7 @@ def evaluate_daily_regime_states(
         rows.append(
             {
                 "date_utc": d,
-                "in_prospective_window": bool(d >= fwd_ts),
+                "in_prospective_window": in_prosp,
                 "prior_30d_spread_apr": sp,
                 "fedwire_open": fw_open,
                 "prior_day_open_position": open_pos,
