@@ -31,7 +31,12 @@ from finda_perp.data_sources.binance_tradfi import (
     TRADFI_RAW_DIR,
     build_tradfi_daily_panels,
 )
-from finda_perp.evaluation import excess_sharpe, newey_west_tstat, paired_block_bootstrap_diff
+from finda_perp.evaluation import (
+    excess_sharpe,
+    expected_shortfall_returns,
+    newey_west_tstat,
+    paired_block_bootstrap_diff,
+)
 from finda_perp.strategies.crowding import compute_crowding_overlay_scale
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
@@ -221,17 +226,22 @@ def evaluate_portfolio_series(
     sync_dd: pd.Series,
     rf_daily: pd.Series,
     fee_bps_oneway: float = 5.0,
+    entry_open: pd.DataFrame | None = None,
 ) -> Tuple[dict, pd.DataFrame]:
     """Evaluate portfolio using drifted-weight turnover, final close fee, and true synchronous mark DD."""
-    # Exclude final calendar date where next-day exit doesn't exist yet (2026-12-03)
+    # Zero out unfillable orders (`entry_open.isna()`) strictly at execution time (after causal ranking)
+    w_exec = weights.where(entry_open.reindex_like(weights).notna(), 0.0) if entry_open is not None else weights
+    # Exclude final calendar date where next-day exit doesn't exist yet,
+    # and KEEP interior flat sessions between first and last active day so exit/re-entry turnover is never dropped!
     has_next_session = fwd_price_ret.notna().any(axis=1)
-    active_days = (weights.abs().sum(axis=1) > 1e-8) & has_next_session
-    eval_dates = weights.index[active_days]
+    active_days = (w_exec.abs().sum(axis=1) > 1e-8) & has_next_session
+    active_idx = w_exec.index[active_days]
+    if len(active_idx) < 5:
+        return {"n_days": len(active_idx)}, pd.DataFrame()
+    in_span = (w_exec.index >= active_idx[0]) & (w_exec.index <= active_idx[-1]) & has_next_session
+    eval_dates = w_exec.index[in_span]
 
-    if len(eval_dates) < 5:
-        return {"n_days": len(eval_dates)}, pd.DataFrame()
-
-    w_eval = weights.loc[eval_dates]
+    w_eval = w_exec.loc[eval_dates]
     pr_eval = fwd_price_ret.loc[eval_dates]
     fr_eval = fwd_funding_long.loc[eval_dates]
     tot_eval = pr_eval + fr_eval
@@ -239,30 +249,37 @@ def evaluate_portfolio_series(
     # Count any missing-exit held legs (never retroactively alter weights!)
     missing_exit_legs = int(((w_eval.abs() > 1e-8) & tot_eval.isna()).sum().sum())
 
-    # Drifted-weight turnover calculation
+    # Drifted-weight turnover calculation:
+    # Contract notional drifts strictly with price return `r_p` (funding `r_f` is cash flow, not notional drift),
+    # divided by post-fee end-of-day NAV `1 + net_ret_t`.
     cols = w_eval.columns
     w_prev_drifted = np.zeros(len(cols), dtype=float)
     turnover_arr = np.zeros(len(eval_dates), dtype=float)
     gross_ret_arr = np.zeros(len(eval_dates), dtype=float)
+    net_ret_arr = np.zeros(len(eval_dates), dtype=float)
     fund_pnl_arr = np.zeros(len(eval_dates), dtype=float)
+    fee_rate = fee_bps_oneway / 10000.0
 
     for k, d in enumerate(eval_dates):
         w_cur = w_eval.loc[d].to_numpy(dtype=float)
-        turnover_arr[k] = float(np.abs(w_cur - w_prev_drifted).sum())
+        to_k = float(np.abs(w_cur - w_prev_drifted).sum())
+        turnover_arr[k] = to_k
         r_p = np.nan_to_num(pr_eval.loc[d].to_numpy(dtype=float), nan=0.0)
         r_f = np.nan_to_num(fr_eval.loc[d].to_numpy(dtype=float), nan=0.0)
         r_t = r_p + r_f
         g_ret = float(np.dot(w_cur, r_t))
+        n_ret = g_ret - to_k * fee_rate
         gross_ret_arr[k] = g_ret
+        net_ret_arr[k] = n_ret
         fund_pnl_arr[k] = float(np.dot(w_cur, r_f))
-        denom = max(1.0 + g_ret, 1e-6)
-        w_prev_drifted = (w_cur * (1.0 + r_t)) / denom
+        denom = max(1.0 + n_ret, 1e-6)
+        w_prev_drifted = (w_cur * (1.0 + r_p)) / denom
 
-    # Add end-of-sample close-out turnover on final bar
-    turnover_arr[-1] += float(np.abs(w_prev_drifted).sum())
-
-    fee_drag = turnover_arr * (fee_bps_oneway / 10000.0)
-    net_ret_arr = gross_ret_arr - fee_drag
+    # Add end-of-sample close-out turnover & fee on final bar:
+    # `w_prev_drifted` is expressed in end-of-day NAV units (`1 + net_ret[-1]`), so convert to start-of-day NAV.
+    close_to = float(np.abs(w_prev_drifted).sum())
+    turnover_arr[-1] += close_to
+    net_ret_arr[-1] = (1.0 + net_ret_arr[-1]) * (1.0 - close_to * fee_rate) - 1.0
     rf_arr = rf_daily.reindex(eval_dates).fillna(0.0).to_numpy(dtype=float)
     gross_exp_arr = w_eval.abs().sum(axis=1).to_numpy(dtype=float)
 
@@ -293,8 +310,7 @@ def evaluate_portfolio_series(
     sr_net = excess_sharpe(net_ret_arr, rf_arr, periods_per_year=252.0)
     sr_gross = excess_sharpe(gross_ret_arr, rf_arr, periods_per_year=252.0)
     nw_t, nw_p = newey_west_tstat(net_ret_arr - rf_arr, lags=5)
-    q05 = np.percentile(net_ret_arr, 5.0)
-    es95_loss = float(-net_ret_arr[net_ret_arr <= q05].mean() * 100.0)
+    es95_loss = float(-expected_shortfall_returns(net_ret_arr, alpha=0.95) * 100.0)
 
     summ = {
         "n_days": int(n_d),
@@ -339,8 +355,7 @@ def paired_es95_bootstrap(ret_ov: np.ndarray, ret_bench: np.ndarray, block_size:
         return {"es95_red_pct": float("nan"), "ci_low": float("nan"), "ci_high": float("nan"), "p_le_zero": float("nan")}
 
     def _es_loss(x: np.ndarray) -> float:
-        q = np.percentile(x, 5.0)
-        return float(-x[x <= q].mean() * 100.0)
+        return float(-expected_shortfall_returns(x, alpha=0.95) * 100.0)
 
     obs = _es_loss(b) - _es_loss(a)
     rng = np.random.default_rng(seed)
@@ -392,8 +407,8 @@ def run_backtest() -> None:
     score_c_mean = 0.5 * (z_prem_mean + z_oi)
     score_signed_oi = np.sign(prem_close.where(liq_ok)) * z_oi
 
-    # P0 fix: ZERO forward look-ahead in eligibility (uses entry_open.notna(), NEVER fwd_tot_ret.notna()!)
-    eligible_base = liq_ok & score_c.notna() & entry_open.notna()
+    # Strictly causal eligibility at decision_ts (16:00 ET close): NEVER peek at future +1h `entry_open.notna()`!
+    eligible_base = liq_ok & score_c.notna()
     cs_counts = eligible_base.sum(axis=1)
     valid_days = cs_counts[cs_counts >= MIN_CS_N]
     print(f"Strictly causal eligible days (N >= {MIN_CS_N}, fill=+1h): {len(valid_days)} days "
@@ -405,11 +420,11 @@ def run_backtest() -> None:
     # =========================================================================
     ic_specs = [
         ("crowding_C_primary (-C -> contrarian)", -score_c, eligible_base),
-        ("component_prem_close (-z_prem)", -z_prem, liq_ok & z_prem.notna() & entry_open.notna()),
-        ("component_dlog_oi (-z_oi)", -z_oi, liq_ok & z_oi.notna() & entry_open.notna()),
-        ("diagnostic_prem_reg_mean (-C_mean)", -score_c_mean, liq_ok & score_c_mean.notna() & entry_open.notna()),
+        ("component_prem_close (-z_prem)", -z_prem, liq_ok & z_prem.notna()),
+        ("component_dlog_oi (-z_oi)", -z_oi, liq_ok & z_oi.notna()),
+        ("diagnostic_prem_reg_mean (-C_mean)", -score_c_mean, liq_ok & score_c_mean.notna()),
         ("diagnostic_signed_oi (-sign(prem)*z_oi)", -score_signed_oi, eligible_base & score_signed_oi.notna()),
-        ("orderflow_②_standalone (+I)", orderflow, liq_ok & orderflow.notna() & entry_open.notna()),
+        ("orderflow_②_standalone (+I)", orderflow, liq_ok & orderflow.notna()),
     ]
     ic_rows = []
     for name, sig_df, mask in ic_specs:
@@ -438,7 +453,7 @@ def run_backtest() -> None:
     port_rows = []
     df_c1_5bp = pd.DataFrame()
     for fee_bps in (0.0, 1.8, 5.0, 10.0):
-        s, df_ev = evaluate_portfolio_series(w_c1, fwd_price_ret, fwd_funding_long, fwd_mae_long, fwd_mae_short, sync_dd_c1, rf_daily, fee_bps_oneway=fee_bps)
+        s, df_ev = evaluate_portfolio_series(w_c1, fwd_price_ret, fwd_funding_long, fwd_mae_long, fwd_mae_short, sync_dd_c1, rf_daily, fee_bps_oneway=fee_bps, entry_open=entry_open)
         s["variant"] = f"①_crowding_ls_fee_{fee_bps}bp"
         port_rows.append(s)
         if fee_bps == 5.0:
@@ -518,8 +533,11 @@ def run_backtest() -> None:
         fm_c.append(float(b[1]))
         fm_of.append(float(b[2]))
         rc, ro, ry = stats.rankdata(xc), stats.rankdata(xo), stats.rankdata(y)
-        sl = np.cov(ro, rc, ddof=1)[0, 1] / max(np.var(rc, ddof=1), 1e-12)
-        pr, _ = stats.pearsonr(ro - sl * rc, ry)
+        var_rc = max(np.var(rc, ddof=1), 1e-12)
+        sl_o = np.cov(ro, rc, ddof=1)[0, 1] / var_rc
+        sl_y = np.cov(ry, rc, ddof=1)[0, 1] / var_rc
+        # True partial Spearman correlation: residualize BOTH orderflow rank and return rank on crowding rank
+        pr, _ = stats.pearsonr(ro - sl_o * rc, ry - sl_y * rc)
         if np.isfinite(pr):
             res_ics.append(float(pr))
 
@@ -533,8 +551,8 @@ def run_backtest() -> None:
     w_12_al = build_crowding_weights(score_12, betas_df, elig_12)
     dd_c1_al = compute_synchronous_hourly_dd(w_c1_al, entry_open, hourly_mark, fill_utc_series)
     dd_12_al = compute_synchronous_hourly_dd(w_12_al, entry_open, hourly_mark, fill_utc_series)
-    s_c1_al, df_c1_al = evaluate_portfolio_series(w_c1_al, fwd_price_ret, fwd_funding_long, fwd_mae_long, fwd_mae_short, dd_c1_al, rf_daily, fee_bps_oneway=5.0)
-    s_12_al, df_12_al = evaluate_portfolio_series(w_12_al, fwd_price_ret, fwd_funding_long, fwd_mae_long, fwd_mae_short, dd_12_al, rf_daily, fee_bps_oneway=5.0)
+    s_c1_al, df_c1_al = evaluate_portfolio_series(w_c1_al, fwd_price_ret, fwd_funding_long, fwd_mae_long, fwd_mae_short, dd_c1_al, rf_daily, fee_bps_oneway=5.0, entry_open=entry_open)
+    s_12_al, df_12_al = evaluate_portfolio_series(w_12_al, fwd_price_ret, fwd_funding_long, fwd_mae_long, fwd_mae_short, dd_12_al, rf_daily, fee_bps_oneway=5.0, entry_open=entry_open)
     comm_12 = df_c1_al.index.intersection(df_12_al.index)
     boot_12 = paired_block_bootstrap_diff(
         df_12_al.loc[comm_12, "net_ret"].to_numpy() * 252.0 * 100.0,
@@ -616,8 +634,8 @@ def run_backtest() -> None:
     def _run_horse_race(sleeve_name: str, w_raw: pd.DataFrame, w_ov: pd.DataFrame) -> Tuple[List[dict], List[dict]]:
         dd_raw = compute_synchronous_hourly_dd(w_raw, entry_open, hourly_mark, fill_utc_series)
         dd_ov = compute_synchronous_hourly_dd(w_ov, entry_open, hourly_mark, fill_utc_series)
-        s_raw, df_raw = evaluate_portfolio_series(w_raw, fwd_price_ret, fwd_funding_long, fwd_mae_long, fwd_mae_short, dd_raw, rf_daily, fee_bps_oneway=5.0)
-        s_ov, df_ov = evaluate_portfolio_series(w_ov, fwd_price_ret, fwd_funding_long, fwd_mae_long, fwd_mae_short, dd_ov, rf_daily, fee_bps_oneway=5.0)
+        s_raw, df_raw = evaluate_portfolio_series(w_raw, fwd_price_ret, fwd_funding_long, fwd_mae_long, fwd_mae_short, dd_raw, rf_daily, fee_bps_oneway=5.0, entry_open=entry_open)
+        s_ov, df_ov = evaluate_portfolio_series(w_ov, fwd_price_ret, fwd_funding_long, fwd_mae_long, fwd_mae_short, dd_ov, rf_daily, fee_bps_oneway=5.0, entry_open=entry_open)
         comm = df_raw.index.intersection(df_ov.index)
         df_raw, df_ov = df_raw.loc[comm], df_ov.loc[comm]
 

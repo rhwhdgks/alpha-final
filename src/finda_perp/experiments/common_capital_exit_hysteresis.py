@@ -126,14 +126,21 @@ def _post_impact_close_nav(
         costs_nav[idx_i] = c_usd / aum_usd * base_nav
 
     # Map each window fill strictly into its evaluation interval `(close_index[j-1], close_index[j]]` (j >= 1):
-    # - Equity close auctions fill AT close `T`, completing interval ending at `T` (`side="left"`).
-    # - Crypto open fills stamped at `T` open the NEXT hourly bar `[T, T+1h)`, belonging to the interval AFTER `T` (`side="right"`).
+    # - When `bar_open_ts` is present (all real `_window_orders` outputs), use `bar_end = bar_open_ts + HOUR`
+    #   so equity open-gap liquidations at session boundary `T` map cleanly to `(T, T_next]`.
+    # - Fallback for minimal synthetic DataFrames without `bar_open_ts`: equity `side="left"`, crypto `side="right"`.
     close_arr = close_index.to_numpy()
-    fill_arr = pd.DatetimeIndex(tr_df["fill_ts"]).to_numpy()
-    is_eq_arr = tr_df["is_equity"].to_numpy(dtype=bool)
-    pos_eq = np.searchsorted(close_arr, fill_arr, side="left")
-    pos_cr = np.searchsorted(close_arr, fill_arr, side="right")
-    pos = np.where(is_eq_arr, pos_eq, pos_cr)
+    if "bar_open_ts" in tr_df.columns and tr_df["bar_open_ts"].notna().all():
+        bar_end_arr = (pd.DatetimeIndex(tr_df["bar_open_ts"]) + HOUR).to_numpy()
+        pos = np.searchsorted(close_arr, bar_end_arr, side="left")
+    else:
+        fill_arr = pd.DatetimeIndex(tr_df["fill_ts"]).to_numpy()
+        is_eq_arr = tr_df["is_equity"].to_numpy(dtype=bool)
+        pos = np.where(
+            is_eq_arr,
+            np.searchsorted(close_arr, fill_arr, side="left"),
+            np.searchsorted(close_arr, fill_arr, side="right"),
+        )
     pos = np.clip(pos, 1, len(close_index) - 1)
     drag_by_close = np.zeros(len(close_index), dtype=float)
     np.add.at(drag_by_close, pos, costs_nav)
@@ -185,17 +192,28 @@ def _funding_and_entry_diagnostics(
     # Replay per-symbol open quantity to compute:
     # (a) exact gross per-symbol negative funding paid (without cross-symbol netting), and
     # (b) missed equity entry signals (excluding the final terminal bar where new buys are disabled).
-    win_ords = _window_orders(ords, start_ts, end_ts)
+    qty_kinds = {"enter", "resize", "exit", "terminal", "liquidation", "emergency_deleverage"}
+    win_ords = _window_orders(ords, start_ts, end_ts, equity_symbols=eq_syms)
     syms = sorted(panels)
     qty_state = {s: 0.0 for s in syms}
-    pre = ords[ords["fill_ts"] <= start_ts]
-    for r in pre.itertuples(index=False):
-        if r.kind in ("enter", "resize", "exit", "terminal", "liquidation"):
-            if (r.fill_ts < start_ts) or (r.symbol in eq_syms and r.fill_ts == start_ts):
+    has_bar_col = "bar_open_ts" in ords.columns and ords["bar_open_ts"].notna().all()
+    if has_bar_col:
+        pre = ords.loc[pd.to_datetime(ords["bar_open_ts"], utc=True) < start_ts]
+        for r in pre.itertuples(index=False):
+            if r.kind in qty_kinds:
                 qty_state[r.symbol] = float(r.short_target)
-    win_by_ts: dict[pd.Timestamp, list] = {}
+    else:
+        pre = ords[ords["fill_ts"] <= start_ts]
+        for r in pre.itertuples(index=False):
+            if r.kind in qty_kinds:
+                if (r.fill_ts < start_ts) or (r.symbol in eq_syms and r.fill_ts == start_ts):
+                    qty_state[r.symbol] = float(r.short_target)
+
+    has_phase_col = "phase" in win_ords.columns and win_ords["phase"].notna().all()
+    win_by_bar: dict[pd.Timestamp, list] = {}
     for r in win_ords.itertuples(index=False):
-        win_by_ts.setdefault(r.fill_ts, []).append(r)
+        if r.kind in qty_kinds:
+            win_by_bar.setdefault(pd.Timestamp(r.bar_open_ts), []).append(r)
 
     missed = 0
     gross_neg_paid_nav = 0.0
@@ -203,57 +221,132 @@ def _funding_and_entry_diagnostics(
     last_bar_open = hourly_flows.index[-1]
     for bar_open in hourly_flows.index:
         bar_end = bar_open + HOUR
-        # Replay exact per-symbol, per-event funding (matches common_capital.py L411-425 & L476):
-        # 1) offset == 0 events and lump funding accrue BEFORE crypto open fills
-        for s, q in qty_state.items():
-            if q > 0.0:
-                ev_list = panels[s].at[bar_open, "funding_events"] if "funding_events" in panels[s].columns else None
-                if isinstance(ev_list, (list, tuple)):
-                    for offset, rate, price in ev_list:
-                        if offset <= 0:
-                            cf = q * float(rate) * float(price)
-                            replayed_net_nav += cf
-                            if cf < 0.0:
-                                gross_neg_paid_nav += -cf
-                else:
-                    cf = q * float(panels[s].at[bar_open, "funding_cash_per_short_unit"])
+        bar_orders = win_by_bar.get(bar_open, ())
+
+        def _order_phase(row) -> str:
+            if has_phase_col:
+                return str(row.phase)
+            fts = pd.Timestamp(row.fill_ts)
+            if row.kind == "liquidation":
+                if fts == bar_open:
+                    return "open_liq"
+                if fts == bar_end - pd.Timedelta(milliseconds=1):
+                    return "intrabar_liq"
+                return "post_open_funding_liq"
+            if row.kind == "emergency_deleverage":
+                return "open_emerg"
+            if row.kind == "terminal":
+                return "terminal_fill"
+            return "close_fill" if row.symbol in eq_syms else "open_fill"
+
+        liq_this_bar: set[str] = set()
+        # 0) Open-gap liquidations at bar_open execute BEFORE funding (common_capital.py L756)
+        for r in bar_orders:
+            if _order_phase(r) == "open_liq":
+                qty_state[r.symbol] = float(r.short_target)
+                liq_this_bar.add(r.symbol)
+
+        # 1) Lump funding + offset == 0 events accrue BEFORE crypto open fills (L757-L761)
+        for s in syms:
+            q = qty_state[s]
+            if q <= 0.0:
+                continue
+            ev_list = panels[s].at[bar_open, "funding_events"] if "funding_events" in panels[s].columns else None
+            if isinstance(ev_list, (list, tuple)):
+                zero_evs = [(int(offset), float(rate), float(price)) for offset, rate, price in ev_list if int(offset) <= 0]
+                zero_evs.sort(key=lambda x: x[0])
+                for ev_idx, (offset, rate, price) in enumerate(zero_evs):
+                    q_cur = qty_state[s]
+                    if q_cur <= 0.0:
+                        break
+                    cf = q_cur * rate * price
                     replayed_net_nav += cf
                     if cf < 0.0:
                         gross_neg_paid_nav += -cf
+                    # Apply funding liquidation only if price matches or this is the last event at (s, offset)
+                    ev_ts = bar_open + pd.Timedelta(milliseconds=offset)
+                    is_last_same_off = (ev_idx + 1 == len(zero_evs)) or (zero_evs[ev_idx + 1][0] != offset)
+                    for r in bar_orders:
+                        if (
+                            r.symbol == s
+                            and _order_phase(r) == "open_funding_liq"
+                            and pd.Timestamp(r.fill_ts) == ev_ts
+                            and (is_last_same_off or np.isclose(float(r.perp_price), price, rtol=1e-9, atol=1e-9))
+                        ):
+                            qty_state[s] = float(r.short_target)
+                            liq_this_bar.add(s)
+            else:
+                cf = q * float(panels[s].at[bar_open, "funding_cash_per_short_unit"])
+                replayed_net_nav += cf
+                if cf < 0.0:
+                    gross_neg_paid_nav += -cf
 
-        # Crypto open fills execute at bar_open
-        for r in win_by_ts.get(bar_open, ()):
-            if r.symbol not in eq_syms and r.kind in ("enter", "resize", "exit", "terminal", "liquidation"):
+        # Post-lump-funding open liquidations + crypto open fills + emergency deleverage + post-emerg liquidations
+        for r in bar_orders:
+            ph = _order_phase(r)
+            if ph in ("open_funding_liq", "open_fill", "open_emerg", "open_post_emerg_liq"):
                 qty_state[r.symbol] = float(r.short_target)
+                if r.kind == "liquidation":
+                    liq_this_bar.add(r.symbol)
 
-        # 2) offset > 0 events accrue AFTER crypto open fills and BEFORE equity close auction
-        for s, q in qty_state.items():
-            if q > 0.0 and "funding_events" in panels[s].columns:
+        # 2) offset > 0 funding events accrue AFTER crypto open fills in exact offset order (L872)
+        post_events = []
+        for s in syms:
+            if qty_state[s] > 0.0 and "funding_events" in panels[s].columns:
                 ev_list = panels[s].at[bar_open, "funding_events"]
                 if isinstance(ev_list, (list, tuple)):
                     for offset, rate, price in ev_list:
-                        if offset > 0:
-                            cf = q * float(rate) * float(price)
-                            replayed_net_nav += cf
-                            if cf < 0.0:
-                                gross_neg_paid_nav += -cf
+                        if int(offset) > 0:
+                            post_events.append((int(offset), s, float(rate), float(price)))
+        post_events.sort(key=lambda x: (x[0], x[1]))
+        for ev_idx, (offset, s, rate, price) in enumerate(post_events):
+            q_cur = qty_state[s]
+            if q_cur <= 0.0:
+                continue
+            cf = q_cur * rate * price
+            replayed_net_nav += cf
+            if cf < 0.0:
+                gross_neg_paid_nav += -cf
+            ev_ts = bar_open + pd.Timedelta(milliseconds=offset)
+            is_last_same = (
+                ev_idx + 1 == len(post_events)
+                or post_events[ev_idx + 1][0] != offset
+                or post_events[ev_idx + 1][1] != s
+            )
+            for r in bar_orders:
+                if (
+                    r.symbol == s
+                    and _order_phase(r) == "post_open_funding_liq"
+                    and pd.Timestamp(r.fill_ts) == ev_ts
+                    and (is_last_same or np.isclose(float(r.perp_price), price, rtol=1e-9, atol=1e-9))
+                ):
+                    qty_state[s] = float(r.short_target)
+                    liq_this_bar.add(s)
 
-        # Equity close auction: check flat entrants (excluding final terminal bar where new buys are blocked)
+        # 3) Intrabar high-mark liquidations at bar_end - 1ms execute BEFORE equity close auction (L873)
+        for r in bar_orders:
+            if _order_phase(r) == "intrabar_liq":
+                qty_state[r.symbol] = float(r.short_target)
+                liq_this_bar.add(r.symbol)
+
+        # 4) Equity close auction & terminal close-out at bar_end (L1001, L1035)
         flat_enters: set[str] = set()
         if bar_open < last_bar_open:
             flat_enters = {
                 s
                 for s in eq_syms
-                if bool(panels[s].at[bar_open, "is_us_close"])
+                if s not in liq_this_bar
+                and bool(panels[s].at[bar_open, "is_us_close"])
                 and bool(panels[s].at[bar_open, "enter"])
                 and not bool(panels[s].at[bar_open, "exit"])
                 and qty_state[s] <= 0.0
             }
         filled_enters: set[str] = set()
-        for r in win_by_ts.get(bar_end, ()):
-            if r.symbol in eq_syms and r.kind in ("enter", "resize", "exit", "terminal", "liquidation"):
+        for r in bar_orders:
+            ph = _order_phase(r)
+            if ph in ("close_fill", "terminal_fill"):
                 qty_state[r.symbol] = float(r.short_target)
-                if r.kind == "enter":
+                if r.symbol in eq_syms and r.kind == "enter":
                     filled_enters.add(r.symbol)
         missed += len(flat_enters - filled_enters)
 
@@ -446,18 +539,25 @@ def run(
             oes_ret_pct = float(next(r for r in oes_periods if r["period"] == "full")["period_return_pct"])
             oes_win = bk_oes.loc[start_ts - HOUR : end_ts - HOUR]
             oes_base_nav = float(oes_win.nav.iloc[0])
+            oes_flows = oes_win.iloc[1:]
         else:
             oes_win = bk_oes.loc[start_ts : end_ts - HOUR]
             oes_base_nav = 1.0
             oes_ret_pct = float((oes_win.nav.iloc[-1] / oes_base_nav - 1.0) * 100.0)
-        oes_liqs = int(oes_win["liquidations"].sum())
-        oes_shortfall_bp = float(oes_win["margin_shortfall"].sum() / oes_base_nav * 10_000.0)
-        # Portfolio-level aggregate maintenance-margin cushion across active hours: (margin - mmr_req) / total_short
-        tot_short = oes_win["equity_short"] + oes_win["crypto_short"]
-        mmr_req = oes_win["equity_short"] * 0.01 + oes_win["crypto_short"] * 0.005
+            oes_flows = oes_win
+        oes_liqs = int(oes_flows["liquidations"].sum())
+        oes_shortfall_bp = float(oes_flows["margin_shortfall"].sum() / oes_base_nav * 10_000.0)
+        # Portfolio-level aggregate maintenance-margin cushion using consistent mark-to-mark equity (`margin_mark`)
+        tot_short = oes_flows["equity_short"] + oes_flows["crypto_short"]
+        mmr_req = (
+            oes_flows["mmr_req"]
+            if "mmr_req" in oes_flows.columns
+            else (oes_flows["equity_short"] * 0.01 + oes_flows["crypto_short"] * 0.005)
+        )
+        m_eq = oes_flows["margin_mark"] if "margin_mark" in oes_flows.columns else oes_flows["margin"]
         act_hrs = tot_short > 1e-12
         oes_min_port_mmr_cushion_pct = (
-            float(((oes_win.loc[act_hrs, "margin"] - mmr_req.loc[act_hrs]) / tot_short.loc[act_hrs]).min() * 100.0)
+            float(((m_eq.loc[act_hrs] - mmr_req.loc[act_hrs]) / tot_short.loc[act_hrs]).min() * 100.0)
             if act_hrs.any()
             else float("nan")
         )

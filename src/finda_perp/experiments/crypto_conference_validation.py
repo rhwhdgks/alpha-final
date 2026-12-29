@@ -100,7 +100,7 @@ def load_observed_buidl_hourly(
     return pd.Series(np.expm1(np.log1p(apy_s.clip(lower=0.0)) / HOURS_PER_YEAR), index=clock, dtype=float)
 
 
-def prepare_tiered_krestenko_schedules(ctx: dict) -> dict:
+def prepare_tiered_krestenko_schedules(ctx: dict, *, histories: dict | None = None) -> dict:
     """Recompute Krestenko schedules using per-coin `$2M` marginal tier MMR for 1d, closed_only, and next_rebal_open."""
     clock = ctx["clock"]
     h_fw = ctx["h_fedwire"]
@@ -110,7 +110,8 @@ def prepare_tiered_krestenko_schedules(ctx: dict) -> dict:
 
     from finda_perp.experiments.carry_robustness_and_empirical import load_asset_panels
 
-    histories = load_asset_panels()
+    if histories is None:
+        histories = load_asset_panels()
     lev_sched: dict[str, dict[str, pd.Series]] = {
         "kr_1d": {},
         "kr_fedwire": {},
@@ -179,12 +180,16 @@ def _build_realistic_panels(
     signal_mode: str = "zero_cross",
     use_raw_funding_events: bool = False,
 ) -> dict[str, pd.DataFrame]:
-    if signal_mode not in ("zero_cross", "he_daily", "ou_cost_amort"):
+    if signal_mode not in ("zero_cross", "he_daily", "ou_cost_amort", "simple_carry"):
         raise ValueError(f"Unsupported signal_mode: {signal_mode}")
     out = {}
     for sym in symbols:
         p = _attach_impact_cols(ctx["base_panels"][sym].loc[s_ts:e_ts], ctx["bar_stats"][sym])
-        if signal_mode == "he_daily":
+        if signal_mode == "simple_carry":
+            # Always seek the hedge, even through negative funding. Risk gates apply below.
+            p["enter_raw"] = True
+            p["exit_raw"] = False
+        elif signal_mode == "he_daily":
             hs = ctx["he_signals"][sym].loc[s_ts:e_ts]
             p["enter_raw"] = hs["enter_raw"].astype(bool)
             p["exit_raw"] = hs["exit_raw"].astype(bool)
@@ -230,6 +235,10 @@ def _assert_raw_signal_identity(
 ) -> None:
     """Guarantee zero raw-signal divergence across all compared collateral/control policies."""
     for sym, p in pmap.items():
+        if signal_mode == "simple_carry":
+            if not p["enter_raw"].all() or p["exit_raw"].any():
+                raise AssertionError(f"Unexpected timing filter for {sym} under {signal_mode}")
+            continue
         if signal_mode == "he_daily":
             ref = ctx["he_signals"][sym].loc[s_ts:e_ts]
         elif signal_mode == "ou_cost_amort":
@@ -252,7 +261,7 @@ def _summarize_onledger_run(
 ) -> dict:
     oes_net = float((bko.nav.iloc[-1] ** (1.0 / nyrs) - 1.0) * 100.0)
     usdt_net = float((bk0.nav.iloc[-1] ** (1.0 / nyrs) - 1.0) * 100.0) if bk0 is not None else float("nan")
-    mdd_onledger = float((bko.nav / bko.nav.cummax() - 1.0).min() * 100.0)
+    mdd_onledger = float((bko.nav / bko.nav.cummax().clip(lower=1.0) - 1.0).min() * 100.0)
     n_liqs, n_days = _liquidation_episodes(ords)
     n_em = int((ords["kind"] == "emergency_deleverage").sum())
     exec_mask = ~ords["kind"].isin(["rejected", "liquidation"]) if len(ords) else pd.Series(dtype=bool)
@@ -410,6 +419,7 @@ def _market_funding_rates(events: dict[str, pd.Series], windows: list[tuple]) ->
 
 def _funding_attribution(
     book: pd.DataFrame, token_h: pd.Series, window: str, signal: str, policy: str, aum_usd: float,
+    *, allow_zero_exposure: bool = False,
 ) -> dict:
     """Link hourly contributions to CAGR and price the terminal cash gap on the original short path."""
     if book.empty or not book.index.equals(token_h.index) or not np.isfinite(token_h).all():
@@ -419,7 +429,8 @@ def _funding_attribution(
         raise ValueError("Nonfinite funding attribution inputs")
     nav = book.nav
     short_years = book.crypto_short.sum() / HOURS_PER_YEAR
-    if short_years <= 0 or (book.crypto_short < 0).any() or (nav <= 0).any() or (token_h <= -1).any():
+    zero_invalid = short_years < 0 if allow_zero_exposure else short_years <= 0
+    if zero_invalid or (book.crypto_short < 0).any() or (nav <= 0).any() or (token_h <= -1).any():
         raise ValueError("Need positive wealth and short exposure to quote a funding rate")
 
     # Both paths start at NAV 1. Use the limiting ratio of one for zero-return hours and years.
@@ -450,8 +461,8 @@ def _funding_attribution(
         "mean_short_nav_pct": (book.crypto_short / nav).mean() * 100,
         "short_usd_years": short_years * aum_usd, "funding_usd": funding * aum_usd,
         "required_funding_usd": (funding + gap) * aum_usd, "passive_minus_oes_end_usd": gap * aum_usd,
-        "held_funding_apr_pct": funding / short_years * 100,
-        "breakeven_funding_apr_pct": (funding + gap) / short_years * 100,
+        "held_funding_apr_pct": funding / short_years * 100 if short_years > 0 else float("nan"),
+        "breakeven_funding_apr_pct": (funding + gap) / short_years * 100 if short_years > 0 else float("nan"),
     }
 
 

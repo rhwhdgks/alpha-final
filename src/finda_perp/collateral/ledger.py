@@ -39,6 +39,8 @@ def simulate_unified_cash_ledger(
 ) -> Dict[str, pd.Series]:
     """Single-ledger daily simulation tracking actual (w_risky, w_usdc, w_ustb) balances."""
     dates = w_target.index
+    if not dates.is_unique or not dates.is_monotonic_increasing:
+        raise ValueError("w_target index must be strictly increasing and unique")
     cols = list(w_target.columns)
     n_days = len(dates)
     n_assets = len(cols)
@@ -57,12 +59,11 @@ def simulate_unified_cash_ledger(
         if pool_cap_usd_series is not None
         else None
     )
-    free_frac = (daily_free_usd / aum_usd) if (daily_free_usd > 0.0 and aum_usd > 0.0) else 0.0
 
     w_t_arr = w_target.to_numpy(dtype=np.float64)
-    reb_arr = reb_mask.to_numpy(dtype=bool)
-    r_arr = ret_df[cols].fillna(0.0).to_numpy(dtype=np.float64)
-    tb_arr = rf_tbill.to_numpy(dtype=np.float64)
+    reb_arr = reb_mask.reindex(dates).fillna(False).to_numpy(dtype=bool)
+    r_arr = ret_df.reindex(dates)[cols].fillna(0.0).to_numpy(dtype=np.float64)
+    tb_arr = rf_tbill.reindex(dates).fillna(0.0).to_numpy(dtype=np.float64)
     y_arr = r_yield_asset.reindex(dates).fillna(0.0).to_numpy(dtype=np.float64)
     fee_arr = (
         fixed_daily_fee.reindex(dates).fillna(0.0).to_numpy(dtype=np.float64)
@@ -70,6 +71,7 @@ def simulate_unified_cash_ledger(
         else np.zeros(n_days)
     )
     tc_rate = tc_bps / 10000.0
+    nav_mult = 1.0
 
     tot_ret = np.zeros(n_days, dtype=np.float64)
     ex_ret = np.zeros(n_days, dtype=np.float64)
@@ -147,8 +149,9 @@ def simulate_unified_cash_ledger(
                     shock_delay_events[t] = True
 
             if t > 0 and is_delayed and need_t > 1e-6:
+                cur_aum = max(aum_usd * nav_mult, 1e-12)
                 pool_headroom = (
-                    min(w_ustb_prev, max(0.0, float(pool_cap_arr[t])) / aum_usd)
+                    min(w_ustb_prev, max(0.0, float(pool_cap_arr[t])) / cur_aum)
                     if (pool_cap_arr is not None and aum_usd > 0.0)
                     else 0.0
                 )
@@ -169,8 +172,19 @@ def simulate_unified_cash_ledger(
         else:
             w_held = w_risky_prev.copy()
 
+        # Enforce exact self-financing budget via fixed-point scaling:
+        # w_held.sum() + tc_rate * |w_held - w_risky_prev|.sum() <= 1.0 (zero unrecorded >100% leverage).
+        for _ in range(8):
+            to_t = float(np.abs(w_held - w_risky_prev).sum())
+            tc_drag = tc_rate * to_t
+            gross_held = float(w_held.sum())
+            avail_after_tc = max(0.0, 1.0 - tc_drag)
+            if gross_held <= avail_after_tc + 1e-12 or gross_held <= 1e-12:
+                break
+            w_held = w_held * (avail_after_tc / gross_held)
         to_t = float(np.abs(w_held - w_risky_prev).sum())
-        idle_t = max(0.0, 1.0 - float(w_held.sum()))
+        tc_drag = tc_rate * to_t
+        idle_t = max(0.0, 1.0 - float(w_held.sum()) - tc_drag)
 
         if t == 0 or not is_delayed:
             w_usdc_target, w_ustb_target = split_idle_for_tomorrow(idle_t, t)
@@ -190,10 +204,12 @@ def simulate_unified_cash_ledger(
                 w_ustb_t = idle_t
                 w_usdc_t = 0.0
 
+        cur_aum = max(aum_usd * nav_mult, 1e-12)
+        free_frac = (daily_free_usd / cur_aum) if (daily_free_usd > 0.0 and aum_usd > 0.0) else 0.0
         mint_amt = max(0.0, w_ustb_t - w_ustb_prev) if t > 0 else 0.0
         redeem_amt = max(0.0, w_ustb_prev - w_ustb_t) if t > 0 else 0.0
         did_tx = (mint_amt > 5e-4) or (redeem_amt > 5e-4)
-        gas_drag = (gas_usd_per_tx / aum_usd) if (did_tx and gas_usd_per_tx > 0.0 and aum_usd > 0.0) else 0.0
+        gas_drag = (gas_usd_per_tx / cur_aum) if (did_tx and gas_usd_per_tx > 0.0 and aum_usd > 0.0) else 0.0
         tot_conv_vol = mint_amt + redeem_amt
         charge_ratio = (
             max(0.0, tot_conv_vol - free_frac) / tot_conv_vol
@@ -205,7 +221,7 @@ def simulate_unified_cash_ledger(
         ) + gas_drag
 
         y_earn = w_ustb_t * y_arr[t]
-        r_tot = float(np.dot(w_held, r_arr[t])) + y_earn - tc_rate * to_t - fee_arr[t] - conv_cost_t
+        r_tot = float(np.dot(w_held, r_arr[t])) + y_earn - tc_drag - fee_arr[t] - conv_cost_t
         tot_ret[t] = r_tot
         ex_ret[t] = r_tot - tb_arr[t]
 
@@ -218,8 +234,13 @@ def simulate_unified_cash_ledger(
         ustb_tx_hist[t] = did_tx
         conv_cost_hist[t] = conv_cost_t
 
-        denom = 1.0 + r_tot
-        w_risky_prev = np.where(w_held != 0.0, w_held * (1.0 + r_arr[t]) / denom, 0.0)
+        denom = max(1.0 + r_tot, 1e-12)
+        nav_mult = max(nav_mult * denom, 1e-12)
+        raw_risky = np.where(w_held != 0.0, w_held * (1.0 + r_arr[t]) / denom, 0.0)
+        risky_sum = float(raw_risky.sum())
+        if risky_sum > 1.0 and risky_sum > 1e-12:
+            raw_risky = raw_risky / risky_sum
+        w_risky_prev = raw_risky
         rem_cap = max(0.0, 1.0 - float(w_risky_prev.sum()))
         w_ustb_prev = min(rem_cap, w_ustb_t * (1.0 + y_arr[t]) / denom)
         w_usdc_prev = max(0.0, rem_cap - w_ustb_prev)

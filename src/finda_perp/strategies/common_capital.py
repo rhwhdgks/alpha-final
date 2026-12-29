@@ -80,10 +80,11 @@ class _Treasury:
             + (self.spot * spot_price + self.perp_equity(perp_price) + self.haircut_lock).sum()
         )
 
-    def sweep(self, nav, wire):
+    def sweep(self, nav, wire, target_buffer=None):
         if wire:
+            buf = self.buffer if target_buffer is None else float(target_buffer)
             liquid = self.liquid(True)
-            self.cash = min(liquid, self.buffer * nav)
+            self.cash = min(liquid, buf * nav)
             self.token = liquid - self.cash
 
     def plan(
@@ -99,11 +100,13 @@ class _Treasury:
         reserved=0.0,
         rebalance_deadband=0.0,
         impact_ctx=None,
+        target_buffer=None,
     ):
         """Choose quantities once. Unfilled sales and future cash flows cannot finance buys."""
         spot, perp, mark = prices
         nav = self.nav(spot, perp)
-        spendable = max(0.0, self.liquid(wire) - self.buffer * nav - reserved)
+        buf = self.buffer if target_buffer is None else float(target_buffer)
+        spendable = max(0.0, self.liquid(wire) - buf * nav - reserved)
         effective = self.perp_equity(perp) + self.haircut_lock
         unit_margin = np.maximum(0.0, mark / leverage + mark - perp) / (1.0 - self.haircut)
         pair_unit = spot + unit_margin
@@ -238,6 +241,8 @@ class _Treasury:
         claims,
         terminal=False,
         impact_ctx=None,
+        bar_open_ts=None,
+        phase: str | None = None,
     ):
         rejected_mask = np.zeros(len(self.symbols), dtype=bool)
         spot, perp, mark = prices
@@ -358,12 +363,26 @@ class _Treasury:
                         if terminal
                         else ("exit" if q[k] == 0 else ("enter" if old[k] == 0 else "resize"))
                     )
+                order_phase = phase or ("terminal_fill" if terminal else ("close_fill" if self.equity[i] else "open_fill"))
                 self.orders.append(
-                    (decision[i], fill[i], self.symbols[i], kind, abs(dq[k]), sp[k], fp[k], old[k], q[k])
+                    (
+                        decision[i],
+                        fill[i],
+                        self.symbols[i],
+                        kind,
+                        abs(dq[k]),
+                        sp[k],
+                        fp[k],
+                        old[k],
+                        q[k],
+                        bar_open_ts if bar_open_ts is not None else pd.Timestamp(fill[i]),
+                        order_phase,
+                        bool(self.equity[i]),
+                    )
                 )
         return rejected_mask
 
-    def liquidate(self, risk, mmr, t, when, close_auction, intrabar, flow, exposed=True):
+    def liquidate(self, risk, mmr, t, when, close_auction, intrabar, flow, exposed=True, bar_open_ts=None, phase: str = "open_liq"):
         mm_req = self.maintenance_margin(risk, mmr)
         failed = exposed & (self.short > 0) & (self.perp_equity(risk) <= mm_req)
         for i in np.flatnonzero(failed):
@@ -378,6 +397,9 @@ class _Treasury:
                     risk[i],
                     self.short[i],
                     0.0,
+                    bar_open_ts if bar_open_ts is not None else pd.Timestamp(when),
+                    phase,
+                    bool(self.equity[i]),
                 )
             )
             # Isolated margin forfeiture: exchange seizes deposit; unpledged haircut reserve returns to token
@@ -389,7 +411,7 @@ class _Treasury:
             flow["liquidations"] += 1
         return failed
 
-    def unwind(self, mask, spot, slip, t, when, settle, flow, impact_ctx=None):
+    def unwind(self, mask, spot, slip, t, when, settle, flow, impact_ctx=None, bar_open_ts=None, phase: str = "open_unwind"):
         pending = mask & (self.spot > 0) & (self.short == 0) & (self.unwind_at <= t)
         for i in np.flatnonzero(pending):
             gross = self.spot[i] * spot[i]
@@ -406,7 +428,20 @@ class _Treasury:
             else:
                 self.cash += gross - cost
             self.orders.append(
-                (pd.NaT, when, self.symbols[i], "unwind", self.spot[i], spot[i], np.nan, 0.0, 0.0)
+                (
+                    pd.NaT,
+                    when,
+                    self.symbols[i],
+                    "unwind",
+                    self.spot[i],
+                    spot[i],
+                    np.nan,
+                    0.0,
+                    0.0,
+                    bar_open_ts if bar_open_ts is not None else pd.Timestamp(when),
+                    phase,
+                    bool(self.equity[i]),
+                )
             )
             flow["fees"] += cost
             self.spot[i] = 0.0
@@ -439,7 +474,21 @@ class _Treasury:
         flow["margin_shortfall"] += float(shortfall.sum())
 
     def emergency_deleverage(
-        self, active, prices, fees, leverage, alpha_lower, target_qty, t, decision, fill, interval, flow, impact_ctx=None
+        self,
+        active,
+        prices,
+        fees,
+        leverage,
+        alpha_lower,
+        target_qty,
+        t,
+        decision,
+        fill,
+        interval,
+        flow,
+        impact_ctx=None,
+        bar_open_ts=None,
+        phase: str = "open_emerg",
     ):
         """Self-funding 24/7 crypto emergency reduction when collateral share breaches `alpha_lower` after `top_up`.
 
@@ -528,7 +577,20 @@ class _Treasury:
                 self.next_resize[i] = t + int(interval[i])
             flow["fees"] += fee_tot
             self.orders.append(
-                (decision[i], fill[i], self.symbols[i], "emergency_deleverage", dq, sp, fp, q_old, q_new)
+                (
+                    decision[i],
+                    fill[i],
+                    self.symbols[i],
+                    "emergency_deleverage",
+                    dq,
+                    sp,
+                    fp,
+                    q_old,
+                    q_new,
+                    bar_open_ts if bar_open_ts is not None else pd.Timestamp(fill[i]),
+                    phase,
+                    bool(self.equity[i]),
+                )
             )
 
 
@@ -554,6 +616,7 @@ def simulate_common_capital(
     impact_y: float = 0.7,
     release_collateral_to_token_when_wire_closed: bool = False,
     emergency_taker_fees: tuple[float, float] | None = None,
+    buffer_series: pd.Series | None = None,
 ):
     """Start with NAV=1. Hourly output is end-of-bar, indexed by bar start (UTC).
 
@@ -565,6 +628,9 @@ def simulate_common_capital(
     `emergency_fill_lag_bars` independently delays emergency interventions (defaults to `crypto_fill_lag_bars`).
     `mmr_brackets` + `aum_usd` enforce Binance tiered maintenance margin (`notional * rate - cum`).
     `on_ledger_impact_aum > 0` embeds `$10M` square-root market impact directly into ledger fills & margin.
+    `buffer_series` optionally supplies a strictly causal hourly target cash fraction in `[0, 1)` aligned
+    to the market grid (value at bar `t` must depend only on completed bars `<= t - 1` and deterministic
+    calendars); when omitted, scalar `buffer` is used identically everywhere.
     """
     emerg_lag = crypto_fill_lag_bars if emergency_fill_lag_bars is None else int(emergency_fill_lag_bars)
     if not panels or not 0 <= buffer < 1 or not 0 < cap <= 1:
@@ -593,10 +659,20 @@ def simulate_common_capital(
         raise ValueError("Misaligned common capital inputs")
     if not np.isfinite(token_hourly).all() or wire_open.isna().any():
         raise ValueError("Incomplete collateral inputs")
+    if buffer_series is not None:
+        if not buffer_series.index.equals(index):
+            raise ValueError("Misaligned buffer_series input")
+        buf_arr = buffer_series.to_numpy(dtype=float)
+        if not (np.isfinite(buf_arr).all() and (buf_arr >= 0.0).all() and (buf_arr < 1.0).all()):
+            raise ValueError("Invalid buffer_series values; require finite values in [0, 1)")
+        init_buffer = float(buf_arr[0])
+    else:
+        buf_arr = None
+        init_buffer = float(buffer)
     state = _Treasury(
         symbols,
         equity_symbols,
-        buffer,
+        init_buffer,
         margin_haircut=margin_haircut,
         margin_yield_equities=margin_yield_equities,
         mmr_brackets=mmr_brackets,
@@ -612,36 +688,84 @@ def simulate_common_capital(
 
     spot, perp, mark = column("spot"), column("perp"), column("mark")
     sv, pv = column("spot_value"), column("perp_value", "perp")
-    mo, mh = column("mark_open", "mark"), column("mark_high", "mark")
+    # Strictly causal fallback when mark_open is omitted: use prior-bar close mark (and bar-0 perp open),
+    # NEVER same-bar close mark (which would leak future close into opening liquidation checks).
+    mo = np.empty_like(mark, dtype=float)
+    for j, s in enumerate(symbols):
+        if "mark_open" in panels[s]:
+            mo[:, j] = panels[s]["mark_open"].to_numpy(dtype=float)
+        else:
+            mo[0, j] = perp[0, j]
+            mo[1:, j] = mark[:-1, j]
+    mh = column("mark_high", "mark")
     sp_dec, pp_dec, mp_dec = (
-        column("decision_spot", "spot_value"),
-        column("decision_perp", "perp"),
-        column("decision_mark", "mark"),
+        column("decision_spot", "spot_value").astype(float),
+        column("decision_perp", "perp").astype(float),
+        column("decision_mark", "mark").astype(float),
     )
+    # Independently lag each omitted decision_* field so partial specification never leaks bar-close prices.
     for j, s in enumerate(symbols):
         if "decision_spot" not in panels[s]:
-            sp_dec[1:, j], pp_dec[1:, j], mp_dec[1:, j] = sv[:-1, j], pv[:-1, j], mark[:-1, j]
+            sp_dec[1:, j] = sv[:-1, j]
+        if "decision_perp" not in panels[s]:
+            pp_dec[1:, j] = pv[:-1, j]
+        if "decision_mark" not in panels[s]:
+            mp_dec[1:, j] = mark[:-1, j]
     sf, pf, lev, mmr = column("spot_fee"), column("perp_fee"), column("leverage"), column("mmr")
     if (
         not np.isfinite(sv + pv + mo + mh + mark + sp_dec + pp_dec + mp_dec + lev + sf + pf + mmr).all()
         or (lev < 1).any()
     ):
         raise ValueError("Incomplete common market valuation or leverage")
+
+    def _bool_column(flag_name: str) -> np.ndarray:
+        cols_out = []
+        for s in symbols:
+            ser = panels[s][flag_name]
+            if ser.isna().any():
+                raise ValueError(f"NaN value in boolean flag '{flag_name}' for {s}")
+            if pd.api.types.is_bool_dtype(ser):
+                cols_out.append(ser.to_numpy(dtype=bool))
+            else:
+                vals = ser.to_numpy()
+                valid_vals = np.isin(vals, [True, False, 0, 1])
+                if not np.all(valid_vals):
+                    raise ValueError(f"Non-boolean value in flag '{flag_name}' for {s}")
+                cols_out.append(vals.astype(bool))
+        return np.column_stack(cols_out)
+
     enters, exits, tradable, resize = [
-        column(k).astype(bool) for k in ("enter", "exit", "trade", "rebalance")
+        _bool_column(k) for k in ("enter", "exit", "trade", "rebalance")
     ]
-    funding = column("funding_cash_per_short_unit")
+    funding = column("funding_cash_per_short_unit").astype(float)
+    if not np.isfinite(funding).all():
+        raise ValueError("Non-finite funding_cash_per_short_unit in common capital input")
     events_by_hour = defaultdict(list)
     lump_funding = funding.copy()
     for j, s in enumerate(symbols):
         if "funding_events" in panels[s]:
-            lump_funding[:, j] = 0
+            lump_funding[:, j] = 0.0
             for row, events in enumerate(panels[s].funding_events):
+                if not isinstance(events, (list, tuple)):
+                    raise ValueError(f"Invalid funding_events entry for {s} at row {row}")
+                ev_sum = 0.0
                 for offset, rate, price in events:
-                    events_by_hour[row].append((offset, j, rate, price))
+                    off_i = int(offset)
+                    r_f = float(rate)
+                    p_f = float(price)
+                    if not (0 <= off_i < 3_600_000 and np.isfinite(r_f) and np.isfinite(p_f) and p_f > 0.0):
+                        raise ValueError(f"Invalid funding event ({offset}, {rate}, {price}) for {s} at row {row}")
+                    ev_sum += r_f * p_f
+                    events_by_hour[row].append((off_i, j, r_f, p_f))
+                agg_val = float(funding[row, j])
+                if abs(agg_val) > 1e-12 and abs(agg_val - ev_sum) > 1e-8 * max(1.0, abs(agg_val), abs(ev_sum)):
+                    raise ValueError(
+                        f"funding_cash_per_short_unit ({agg_val}) disagrees with funding_events sum ({ev_sum}) for {s} at row {row}"
+                    )
 
     def book_events(t, after_open, now, close, flow):
         failed = np.zeros(len(symbols), dtype=bool)
+        phase_name = "post_open_funding_liq" if after_open else "open_funding_liq"
         for offset, j, rate, price in sorted(events_by_hour.get(t, ())):
             if (offset > 0) != after_open or state.short[j] == 0:
                 continue
@@ -661,6 +785,8 @@ def simulate_common_capital(
                     False,
                     flow,
                     exposed=np.arange(len(symbols)) == j,
+                    bar_open_ts=now,
+                    phase=phase_name,
                 )
         return failed
 
@@ -743,12 +869,12 @@ def simulate_common_capital(
         def stamps(ts):
             return [ts] * len(symbols)
 
-        state.unwind(~eq & tradable[t], spot[t], slip, t, now, settle, flow, impact_ctx=impact_ctx)
-        failed = state.liquidate(mo[t], mmr[t], t, now, close, False, flow)
+        state.unwind(~eq & tradable[t], spot[t], slip, t, now, settle, flow, impact_ctx=impact_ctx, bar_open_ts=now, phase="open_unwind")
+        failed = state.liquidate(mo[t], mmr[t], t, now, close, False, flow, bar_open_ts=now, phase="open_liq")
         received = state.short * lump_funding[t]
         state.deposit += received
         flow["funding"] += received.sum()
-        failed |= state.liquidate(mo[t], mmr[t], t, now, close, False, flow)
+        failed |= state.liquidate(mo[t], mmr[t], t, now, close, False, flow, bar_open_ts=now, phase="open_funding_liq")
         failed |= book_events(t, False, now, close, flow)
 
         crypto_plan, cash_floor_crypto, crypto_claims, plan_decision_ts, crypto_db_skip = crypto_queue.popleft()
@@ -776,6 +902,8 @@ def simulate_common_capital(
             cash_floor_crypto,
             crypto_claims,
             impact_ctx=impact_ctx,
+            bar_open_ts=now,
+            phase="open_fill",
         )
         # Rescue & record margin shortfall on any open short whose resize was rejected
         if (rej_crypto & (state.short > 0)).any():
@@ -816,9 +944,11 @@ def simulate_common_capital(
                 intervals,
                 flow,
                 impact_ctx=impact_ctx,
+                bar_open_ts=now,
+                phase="open_emerg",
             )
             # Re-check immediate open solvency in case on-ledger 5m impact eroded surviving deposit <= MM
-            failed |= state.liquidate(mo[t], mmr[t], t, now, close, False, flow)
+            failed |= state.liquidate(mo[t], mmr[t], t, now, close, False, flow, bar_open_ts=now, phase="open_post_emerg_liq")
         active_emerg = topup_breached | delev_breached
 
         # Margin rescues have access to the cash buffer even when token transfer is shut.
@@ -844,19 +974,24 @@ def simulate_common_capital(
         buy = close & ~blocked & ~sells & (((state.short == 0) & enters[t]) | ((state.short > 0) & resize[t]))
         if t == len(index) - 1:
             buy[:] = sells[:] = False
+        buf_t = float(buf_arr[t]) if buf_arr is not None else float(buffer)
         equity_plan, reserved = state.plan(
-            buy, sells, prices, fees, lev[t], wire, cap_grid[t], scale[t], rebalance_deadband=rebalance_deadband
+            buy, sells, prices, fees, lev[t], wire, cap_grid[t], scale[t],
+            rebalance_deadband=rebalance_deadband, target_buffer=buf_t,
         )
         skipped_eq_resize = wire & buy & (state.short > 0) & ~np.isfinite(equity_plan)
-        equity_floor = buffer * state.nav(prices[0], prices[1])
+        equity_floor = buf_t * state.nav(prices[0], prices[1])
 
         failed_late = book_events(t, True, now, close, flow)
+        failed_high = state.liquidate(
+            mh[t], mmr[t], t, end - datetime.timedelta(milliseconds=1), close, True, flow, bar_open_ts=now, phase="intrabar_liq"
+        )
+        # Snapshot pre-sweep cash, idle token (including any haircut reserve returned on intrabar liquidation),
+        # and surviving posted principal consistently at end-of-hour before crediting yield/custody.
+        flow["cash_accrual_base"] = state.cash
         flow["idle_accrual_base"] = state.token
         flow["idle_yield"] = state.token * rates[t]
         state.token += flow["idle_yield"]
-        failed_high = state.liquidate(
-            mh[t], mmr[t], t, end - datetime.timedelta(milliseconds=1), close, True, flow
-        )
         flow["margin_accrual_base"] = state.posted_principal.sum()
         flow["equity_margin_accrual_base"] = state.posted_principal[eq].sum()
         if margin_yield_on:
@@ -923,6 +1058,7 @@ def simulate_common_capital(
                     | ((state.short > 0) & resize[k] & (k >= state.next_resize))
                 )
             )
+            buf_k = float(buf_arr[k]) if buf_arr is not None else float(buffer)
             plan_impact_ctx = (qvol_arr[t], v1h_arr[t]) if on_ledger_impact_aum > 0.0 else None
             next_plan, next_claims = state.plan(
                 buy,
@@ -936,13 +1072,14 @@ def simulate_common_capital(
                 reserved.sum(),
                 rebalance_deadband=rebalance_deadband,
                 impact_ctx=plan_impact_ctx,
+                target_buffer=buf_k,
             )
             skipped_next_crypto = (
                 wire_flags[k] & buy & (state.short > 0) & ~np.isfinite(next_plan)
                 if rebalance_deadband > 0.0
                 else no_skip.copy()
             )
-            next_floor = buffer * state.nav(prices[0], prices[1])
+            next_floor = buf_k * state.nav(prices[0], prices[1])
             # Strictly causal Krestenko §VIII.B lower-bound check & target qty at bar t close (`mark[t]`, `sv[t]`, `pv[t]`)
             emerg_target_q = empty.copy()
             if has_alpha_lower:
@@ -973,7 +1110,7 @@ def simulate_common_capital(
             amount = state.spot[i] * div[t, i]
             state.receivable[now + fifteen_days] += amount
             flow["dividends"] += amount
-        state.unwind(close, spot[t], slip, t, end, settle, flow)
+        state.unwind(close, spot[t], slip, t, end, settle, flow, bar_open_ts=now, phase="close_unwind")
         rej_eq = state.execute(
             equity_plan,
             (spot[t], perp[t], mark[t]),
@@ -988,6 +1125,8 @@ def simulate_common_capital(
             intervals,
             equity_floor,
             reserved,
+            bar_open_ts=now,
+            phase="close_fill",
         )
         # Rescue & record margin shortfall on any open equity short whose close resize was rejected,
         # blocked by a Fedwire holiday overlapping a NYSE close, or intentionally skipped by rebalance_deadband.
@@ -1002,11 +1141,15 @@ def simulate_common_capital(
         if t == len(index) - 1:
             if np.any(eq & (state.spot > 0) & ~close):
                 raise ValueError("Equity inventory requires a tradable terminal close")
-            if "terminal_close_valid" in panels[symbols[0]]:
-                tcv = np.array([bool(panels[s]["terminal_close_valid"].iloc[t]) for s in symbols], dtype=bool)
-                if np.any(~eq & ((state.spot > 0) | (state.short > 0)) & ~tcv):
-                    raise ValueError("Crypto inventory requires valid raw spot/perp close prices at terminal close-out")
-            state.unwind(~eq | close, sv[t], slip, len(index) + 1, end, settle, flow, impact_ctx=impact_ctx)
+            for j, s in enumerate(symbols):
+                if (
+                    "terminal_close_valid" in panels[s]
+                    and (not eq[j])
+                    and (state.spot[j] > 0 or state.short[j] > 0)
+                    and not bool(panels[s]["terminal_close_valid"].iloc[t])
+                ):
+                    raise ValueError(f"Crypto inventory requires valid raw spot/perp close prices at terminal close-out ({s})")
+            state.unwind(~eq | close, sv[t], slip, len(index) + 1, end, settle, flow, impact_ctx=impact_ctx, bar_open_ts=now, phase="terminal_unwind")
             terminal = np.where(state.short > 0, 0.0, np.nan)
             state.execute(
                 terminal,
@@ -1024,6 +1167,8 @@ def simulate_common_capital(
                 np.zeros(len(symbols)),
                 terminal=True,
                 impact_ctx=impact_ctx,
+                bar_open_ts=now,
+                phase="terminal_fill",
             )
             if not (np.allclose(state.short, 0.0, atol=1e-11) and np.allclose(state.spot, 0.0, atol=1e-11)):
                 raise ArithmeticError("Residual open inventory after terminal close-out")
@@ -1037,11 +1182,18 @@ def simulate_common_capital(
             ).sum()
         )
         nav = state.nav(sv[t], pv[t])
-        state.sweep(nav, wire)
+        state.sweep(nav, wire, target_buffer=buf_t)
         marked = state.perp_equity(pv[t])
+        marked_at_mark = state.perp_equity(mark[t])
+        mmr_req_total = float(state.maintenance_margin(mark[t], mmr[t]).sum())
         spent = state.spot * sv[t] + marked + state.haircut_lock
         short = state.short * mark[t]
-        if nav <= 0 or min(state.cash, state.token, state.broker) < -1e-10:
+        if (
+            not np.isfinite(nav)
+            or nav <= 0
+            or not np.isfinite([state.cash, state.token, state.broker]).all()
+            or min(state.cash, state.token, state.broker) < -1e-10
+        ):
             raise ArithmeticError(f"Invalid common treasury at {now}")
         rows.append(
             dict(
@@ -1052,6 +1204,8 @@ def simulate_common_capital(
                 unsettled=sum(state.pending.values()),
                 dividends_due=sum(state.receivable.values()),
                 margin=marked.sum(),
+                margin_mark=float(marked_at_mark.sum()),
+                mmr_req=mmr_req_total,
                 haircut_lock=state.haircut_lock.sum(),
                 spot_value=(state.spot * sv[t]).sum(),
                 crypto_short=short[~eq].sum(),
@@ -1075,5 +1229,8 @@ def simulate_common_capital(
             "perp_price",
             "short_before",
             "short_target",
+            "bar_open_ts",
+            "phase",
+            "is_equity",
         ],
     )

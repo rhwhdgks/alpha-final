@@ -576,8 +576,8 @@ def test_zero_crossing_raw_signal_identity_and_he_variant():
             assert (~sig_tbl.loc[~is_15, "enter_raw"]).all() and (~sig_tbl.loc[~is_15, "exit_raw"]).all()
         assert (ctx["ou_signals"][sym].loc[is_15, "band"] > 0.0).all()
 
-    # Raw signal identity across every compared policy under all three signal modes
-    for sig_mode in ("zero_cross", "he_daily", "ou_cost_amort"):
+    # Raw signal identity across every compared policy
+    for sig_mode in ("zero_cross", "he_daily", "ou_cost_amort", "simple_carry"):
         for lkey, use_al in [
             ("fixed4", False),
             ("prior_fixed", False),
@@ -729,6 +729,66 @@ def test_funding_parity_uses_terminal_cash_and_held_notional():
         _funding_attribution(book, token.shift(freq="h"), "test", "ou", "test", 1.0)
 
 
+def test_ou_benchmark_reconciles_entries_and_distinct_collateral_paths():
+    from finda_perp.experiments.crypto_conference_validation import prepare_tiered_krestenko_schedules
+    from finda_perp.experiments.crypto_ou_carry import run_window
+
+    start = pd.Timestamp("2024-04-01 00:00Z")
+    end = pd.Timestamp("2024-05-01 23:00Z")
+    ctx = prepare_crypto_context(start=start, end=end)
+    tiered = prepare_tiered_krestenko_schedules(ctx)
+    result = run_window(ctx, tiered, "Main", start, end)
+    stats, attribution = result["performance"].iloc[0], result["attribution"].iloc[0]
+    nav = result["nav"].set_index("hour_utc")
+    np.testing.assert_allclose(nav.passive, (1 + ctx["token_h"].loc[start:end]).cumprod())
+    opened = result["holdings"].opened
+    assert stats.n_entries == len(opened) > 0
+    assert stats.entry_days == opened.dt.normalize().nunique()
+    assert stats.entry_months == opened.dt.strftime("%Y-%m").nunique()
+    for entry in result["holdings"].itertuples():
+        assert ctx["ou_signals"][entry.symbol].at[entry.opened, "enter_raw"]
+    assert attribution.usdt_fixed_path_cagr_pct == stats.usdt_onledger10m_cagr_pct
+    cagr = 100 * (nav[["oes", "passive"]].iloc[-1] ** (8760 / len(nav)) - 1)
+    assert stats.oes_onledger10m_cagr_pct == pytest.approx(cagr.oes, abs=.005)
+    np.testing.assert_allclose(result["paired_vs_passive"].obs_cagr_diff_pp,
+                               cagr.oes - cagr.passive, atol=1e-6)
+
+
+def test_simple_carry_keeps_risk_exits_and_separates_fixed_orders_from_reinvestment():
+    from finda_perp.experiments.crypto_conference_validation import (
+        _build_realistic_panels, prepare_tiered_krestenko_schedules,
+    )
+    from finda_perp.experiments.crypto_simple_carry import SIGNAL, run_window
+
+    start, end = pd.Timestamp("2024-04-01 00:00Z"), pd.Timestamp("2024-04-15 23:00Z")
+    ctx = prepare_crypto_context(start=start, end=end)
+    tiered = prepare_tiered_krestenko_schedules(ctx)
+    # Force the legacy timing rule to stay flat and one symbol to lose eligibility.
+    for panel in ctx["base_panels"].values():
+        panel["enter_raw"], panel["exit_raw"] = False, True
+    risk = tiered["feasible_schedules"]["kr_fedwire"]
+    risk["BTCUSDT"].loc["2024-04-03"] = False
+    panels = _build_realistic_panels(ctx, tiered, "kr_fedwire", True, start, end,
+                                    signal_mode=SIGNAL, use_raw_funding_events=True)
+    for symbol, panel in panels.items():
+        assert panel.enter.equals(risk[symbol])
+        assert panel.exit.equals(~risk[symbol])
+        assert panel.funding_events.equals(ctx["funding_events_map"][symbol])
+    results = run_window(ctx, tiered, "Main", start, end)
+    nav = results["nav"]
+    attribution = results["attribution"].iloc[0]
+    held = results["holdings"].query("symbol == 'BTCUSDT' and collateral == 'oes'")
+    assert held.iloc[0].closed == pd.Timestamp("2024-04-03 00:00Z")
+    assert held.iloc[1].opened >= pd.Timestamp("2024-04-04 00:00Z")
+    assert (nav.fixed.iloc[-1] - nav.usdt.iloc[-1]) * 1e4 == pytest.approx(
+        attribution.total_yield_cum_bp, abs=0.05)
+    assert not nav.fixed.equals(nav.oes)
+    cagr = (nav[["usdt", "oes", "passive"]].iloc[-1] ** (8760 / len(nav)) - 1) * 100
+    for other in ("usdt", "passive"):
+        paired = results["paired"].set_index("comparison").loc[f"oes_vs_{other}"]
+        np.testing.assert_allclose(paired.obs_cagr_diff_pp, cagr.oes - cagr[other], atol=1e-6)
+
+
 def test_future_perturbation_invariance_all_signals(monkeypatch, tmp_path):
     """Mutating future prices/funding/vol/DTB3 (including t0 intra-bar close/high) leaves signals, schedules, and pre-t0 orders/NAV identical."""
     import finda_perp.experiments.crypto_conference_validation as ccv
@@ -808,7 +868,7 @@ def test_future_perturbation_invariance_all_signals(monkeypatch, tmp_path):
         assert bs0["vol_1h_prev"].equals(bs1["vol_1h_prev"])
 
     # Verify actual simulated orders (<= t0 open) and pre-t0 NAV (< t0) are bit-for-bit identical!
-    for sig_mode in ("zero_cross", "he_daily", "ou_cost_amort"):
+    for sig_mode in ("zero_cross", "he_daily", "ou_cost_amort", "simple_carry"):
         pm0 = ccv._build_realistic_panels(ctx_orig, tiered_orig, "kr_fedwire", True, s_ts, e_ts, signal_mode=sig_mode)
         pm1 = ccv._build_realistic_panels(ctx_pert, tiered_pert, "kr_fedwire", True, s_ts, e_ts, signal_mode=sig_mode)
         bk0, o0 = simulate_common_capital(
