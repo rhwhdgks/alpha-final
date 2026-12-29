@@ -401,19 +401,18 @@ def simulate_equity_carry(
     settlement_ns = trade_dates.map({
         d: _settlement_on_next_business_date(d).value for d in trade_dates.unique()
     }).to_numpy(dtype=np.int64)
+    # Strictly calendar-deterministic next scheduled NYSE close (NEVER peek at future observed spot rows!)
+    nyse_hol_arr = np.array(sorted(NYSE_HOLIDAYS_2026), dtype="datetime64[D]")
     next_us_close_ns = np.full(n, ts_ns[-1] + day_ns, dtype=np.int64)
-    for k_idx in range(len(us_close_indices)):
-        i_cur = int(us_close_indices[k_idx])
-        if k_idx + 1 < len(us_close_indices):
-            i_nxt = int(us_close_indices[k_idx + 1])
-            next_us_close_ns[i_cur] = int(ts_ns[i_nxt])
-        else:
-            # The post-sample NYSE date is used only by the optional pre-holiday buffer.
-            next_date = np.busday_offset(np.datetime64(trade_dates.iloc[i_cur]), 1,
-                                         holidays=np.array(sorted(NYSE_HOLIDAYS_2026), dtype="datetime64[D]"),
-                                         roll="backward")
-            hour = 12 if str(next_date) in NYSE_EARLY_CLOSE_DATES_2026 else 15
-            next_us_close_ns[i_cur] = pd.Timestamp(f"{next_date} {hour}:00", tz="America/New_York").value
+    for idx_c in us_close_indices:
+        next_date = np.busday_offset(
+            np.datetime64(trade_dates.iloc[idx_c]),
+            1,
+            holidays=nyse_hol_arr,
+            roll="backward",
+        )
+        hour = 12 if str(next_date) in NYSE_EARLY_CLOSE_DATES_2026 else 15
+        next_us_close_ns[idx_c] = pd.Timestamp(f"{next_date} {hour}:00", tz="America/New_York").value
 
     fed_open = build_fedwire_hourly_mask(times) if cfg.fedwire_delay else np.ones(n, dtype=bool)
     if cfg.dyn_weekend_buffer is not None:

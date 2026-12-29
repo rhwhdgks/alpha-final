@@ -34,6 +34,8 @@ def compute_crowding_signal(
     Inputs must be aligned on regular-hours close timestamps (index = dates, columns = symbols).
     Caller must shift weights by 1 bar (`available_at <= decision_ts < fill_ts`) before applying returns.
     """
+    if not (0.0 < quantile <= 0.5):
+        raise ValueError("quantile must be in (0, 0.5] so long and short buckets never overlap")
     oi_clean = oi_qty_df.where(oi_qty_df > 0.0)
     dlog_oi = np.log(oi_clean).diff()
 
@@ -51,7 +53,9 @@ def compute_crowding_signal(
         s = score.loc[dt_idx].dropna()
         if len(s) < min_cross_section_n:
             continue
-        k = max(1, int(np.floor(len(s) * quantile)))
+        k = min(max(1, int(np.floor(len(s) * quantile))), len(s) // 2)
+        if k < 1:
+            continue
         ranked = s.sort_values()
         longs = ranked.index[:k]
         shorts = ranked.index[-k:]

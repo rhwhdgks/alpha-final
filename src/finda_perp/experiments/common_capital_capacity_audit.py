@@ -97,25 +97,59 @@ def sqrt_impact_bp(
     return float(half_spread_bp + y_coeff * bar_vol * np.sqrt(pov) * 10_000.0)
 
 
-def _window_orders(orders: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
-    """Exact same valuation-window trade selection as `common_capital_execution_audit._traded_notional`."""
+def _window_orders(
+    orders: pd.DataFrame,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    equity_symbols: set[str] | None = None,
+) -> pd.DataFrame:
+    """Select accepted trades belonging to evaluation window `(start, end]` with exact `bar_open_ts`.
+
+    Uses ledger-emitted `bar_open_ts` / `is_equity` when present (handling open-gap liquidations,
+    intrabar `bar_end - 1ms` liquidations, `offset > 0` funding liquidations, emergency deleveraging,
+    and terminal crypto unwinds seamlessly), and falls back safely for legacy 9-column order CSVs.
+    """
     accepted = orders.loc[orders.kind.ne("rejected")].copy()
-    opening = ~accepted.symbol.isin(invested_equity_symbols()) & ~accepted.kind.isin(
-        ["terminal", "liquidation"]
-    )
-    include = ((accepted.fill_ts > start) | (opening & accepted.fill_ts.eq(start))) & (
-        (accepted.fill_ts < end) | (~opening & accepted.fill_ts.eq(end))
-    )
+    if accepted.empty:
+        out = accepted.copy()
+        for col in ("is_equity", "perp_sym", "bar_open_ts", "spot_notional_nav", "perp_notional_nav", "perp_side"):
+            if col not in out.columns:
+                out[col] = pd.Series(dtype=object)
+        return out
+
+    eq_set = set(equity_symbols) if equity_symbols is not None else set(invested_equity_symbols())
+    if "is_equity" in accepted.columns:
+        is_eq = accepted["is_equity"].astype(bool)
+    else:
+        is_eq = accepted["symbol"].isin(eq_set)
+
+    if "bar_open_ts" in accepted.columns and accepted["bar_open_ts"].notna().all():
+        bar_open = pd.to_datetime(accepted["bar_open_ts"], utc=True, format="ISO8601")
+        include = (bar_open >= start) & (bar_open < end)
+    else:
+        fill_utc = pd.to_datetime(accepted["fill_ts"], utc=True, format="ISO8601")
+        # Legacy 9-column fallback:
+        # - Liquidations always belong to `fill_ts.floor("h")` (covers bar_open, bar_open+offset, and bar_end-1ms).
+        # - Equity close auction fills (`enter`, `resize`, `exit`, `unwind`, `terminal`) and crypto `terminal` fills
+        #   belong to `fill_ts - HOUR`.
+        # - Crypto open fills (including ordinary open-bar `unwind`) belong to `fill_ts`.
+        is_liq = accepted["kind"].eq("liquidation")
+        is_close_bar = (~is_liq) & (is_eq | accepted["kind"].eq("terminal"))
+        bar_open = pd.Series(
+            np.where(
+                is_liq,
+                fill_utc.dt.floor("h"),
+                np.where(is_close_bar, fill_utc - HOUR, fill_utc),
+            ),
+            index=accepted.index,
+        )
+        bar_open = pd.to_datetime(bar_open, utc=True, format="ISO8601")
+        include = (bar_open >= start) & (bar_open < end)
+
     traded = accepted.loc[include].copy()
-    traded["is_equity"] = traded.symbol.isin(invested_equity_symbols())
+    traded["is_equity"] = is_eq.loc[include].to_numpy(dtype=bool)
     traded["perp_sym"] = np.where(traded["is_equity"], traded["symbol"] + "USDT", traded["symbol"])
-    # Equity auction & terminal fills occur at bar end (`fill_ts = bar_open + 1h`); crypto open fills at `bar_open`
-    traded["bar_open_ts"] = np.where(
-        traded["is_equity"] | traded["kind"].eq("terminal"),
-        traded["fill_ts"] - HOUR,
-        traded["fill_ts"],
-    )
-    traded["bar_open_ts"] = pd.to_datetime(traded["bar_open_ts"], utc=True)
+    traded["bar_open_ts"] = pd.to_datetime(bar_open.loc[include], utc=True, format="ISO8601")
     traded["spot_notional_nav"] = np.where(traded.kind.ne("liquidation"), traded.qty * traded.spot_price, 0.0)
     traded["perp_notional_nav"] = np.where(traded.kind.ne("unwind"), traded.qty * traded.perp_price, 0.0)
     traded["perp_side"] = np.where(traded.short_target > traded.short_before, "sell", "buy")

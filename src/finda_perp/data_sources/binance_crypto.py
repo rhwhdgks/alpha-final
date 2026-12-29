@@ -238,10 +238,25 @@ def build_hourly_panel(
     spot, miss_s = download_vision_klines_1h(symbol, "spot", start_ym, end_ym)
     perp, miss_p = download_vision_klines_1h(symbol, "perp", start_ym, end_ym)
     mark, miss_m = download_vision_klines_1h(symbol, "mark", start_ym, end_ym)
-    fund = download_rest_funding(symbol, f"{start_ym}-01T00:00:00Z", "2026-11-01T00:00:00Z")
+    end_excl_utc = (pd.Period(end_ym, freq="M") + 1).start_time.tz_localize("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+    fund = download_rest_funding(symbol, f"{start_ym}-01T00:00:00Z", end_excl_utc)
 
-    # Save raw funding separately for auditability
-    fund.to_csv(RAW_CRYPTO_DIR / f"{symbol}_funding_raw.csv", index=False)
+    # Save raw funding without shrinking previously cached broader coverage
+    fund_raw_path = RAW_CRYPTO_DIR / f"{symbol}_funding_raw.csv"
+    if fund_raw_path.exists():
+        old_fund = pd.read_csv(fund_raw_path)
+        if not old_fund.empty and "fundingTime_ms" in old_fund.columns:
+            merged_fund = (
+                pd.concat([old_fund, fund], ignore_index=True)
+                .drop_duplicates("fundingTime_ms", keep="last")
+                .sort_values("fundingTime_ms")
+                .reset_index(drop=True)
+            )
+            merged_fund.to_csv(fund_raw_path, index=False)
+        else:
+            fund.to_csv(fund_raw_path, index=False)
+    else:
+        fund.to_csv(fund_raw_path, index=False)
 
     # Full continuous hourly grid from min common start to max common end (no silent row drops!)
     t_start = max(spot["time"].min(), perp["time"].min())
@@ -293,15 +308,12 @@ def build_hourly_panel(
     df["has_funding"] = df["n_fund_events"].fillna(0).astype(int) > 0
     df["fr"] = df["fr"].fillna(0.0)
 
-    # Strict causal as-of join for FRED DTB3: shift publication by 1 calendar/obs day (available_at <= decision_ts)
-    tb = tbill.sort_values("date").copy()
-    tb["available_at"] = tb["date"] + pd.Timedelta(days=1)
-    df = pd.merge_asof(
-        df.sort_values("time"),
-        tb[["available_at", "dtb3"]].rename(columns={"available_at": "time"}),
-        on="time",
-        direction="backward",
-    )
+    # Strict causal as-of join for FRED H.15 DTB3: next Federal Reserve Board business day at 16:15 ET
+    # (observing Friday holidays for Saturday fixed dates such as Friday 2026-07-03).
+    from finda_perp.experiments.crypto_dynamic_collateral import load_strict_causal_dtb3_hourly
+
+    df = df.sort_values("time").reset_index(drop=True)
+    df["dtb3"] = load_strict_causal_dtb3_hourly(pd.DatetimeIndex(df["time"]), dtb3_csv=tbill_path).to_numpy(dtype=float)
     # Verify NO NaN in dtb3 (so bfill is never needed)
     if df["dtb3"].isna().any():
         raise RuntimeError(f"[{symbol}] NaN found in causal DTB3 merge — extend start date")
