@@ -138,7 +138,7 @@ def overlay_metrics(res: pd.DataFrame, scale: pd.Series) -> dict:
 
 # ---------------------------------------------------------------- 탐색
 
-def run_explore() -> None:
+def run_explore(overwrite_fit: bool = True) -> None:
     feat = load_features()
     start, end = P.EXPLORE_START, P.EXPLORE_END
     days = pd.date_range(start.floor("D"), end.floor("D"), freq="D", tz="UTC")
@@ -192,7 +192,17 @@ def run_explore() -> None:
                     "explore_rejected": overlay_selected is None},
     }
     OUT.mkdir(parents=True, exist_ok=True)
-    FIT_FILE.write_text(json.dumps(fit, ensure_ascii=False, indent=2))
+    if overwrite_fit or not FIT_FILE.exists():
+        FIT_FILE.write_text(json.dumps(fit, ensure_ascii=False, indent=2))
+        shown_fit = fit
+    else:
+        shown_fit = json.loads(FIT_FILE.read_text())
+        beta_keep = np.array(shown_fit["ridge"]["beta"])
+        p_comb = bt.daily_portfolios(combined_signal(X, beta_keep).reindex(days))
+        w_comb = bt.target_weights(p_comb, MAIN_H, pan["tradable"].reindex(days))
+        comb = bt.simulate(w_comb, pan, P.BASE_FEE_SIDE)
+        diff = comb["net"] - main["net"]
+        print(f"[보존] 기존 적합 파일 유지: {FIT_FILE} (일별 결과도 보존 계수 기준으로 생성)")
     cv.to_csv(OUT / "extensions_explore_ridge_cv.csv", index=False)
     ov.to_csv(OUT / "extensions_explore_overlay.csv", index=False)
     pd.DataFrame({"main": main["net"], "combined": comb["net"]}).to_csv(OUT / "extensions_explore_daily.csv")
@@ -207,14 +217,14 @@ def run_explore() -> None:
             "overlay_ann_net_pct", "vol_ann_net_pct", "const_ann_net_pct", "overlay_avg_scale", "vol_avg_scale",
             "overlay_cut_days_pct", "vol_cut_days_pct"]
     print("위험 관리 후보\n" + ov[cols].round(3).to_string(index=False))
-    print(json.dumps(fit, ensure_ascii=False, indent=2))
+    print(json.dumps(shown_fit, ensure_ascii=False, indent=2))
 
 
 def main(argv: list[str]) -> None:
     if len(argv) > 1 and argv[1] == "explore":
-        run_explore()
+        run_explore(overwrite_fit="--keep-fit" not in argv[2:])
     else:
-        raise SystemExit("사용법: explore")
+        raise SystemExit("사용법: explore [--keep-fit]")
 
 
 if __name__ == "__main__":

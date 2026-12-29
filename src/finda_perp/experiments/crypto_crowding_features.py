@@ -12,10 +12,10 @@
     qv_30d           [T-30일, T) 거래대금 합 — 해석용 규모 팩터
     funding_7d       (T-7일, T] 정산 펀딩비 합 — 해석용 캐리 팩터
 - 체결과 손익에 쓰는 값(T 이후 자료, 신호에는 쓰지 않음):
-    vwap_exec        [T, T+1h) 봉 VWAP(없으면 직전 봉 값을 이어 씀 -> 거래 중단·폐지 시 마지막 가격)
-    qv_exec          같은 봉 거래대금(없으면 직전 봉 값)
-    has_exec_bar     그 봉이 실제로 있었는지
-    tradable         [T-24h, T+1h) 안에 봉이 하나라도 있는지. 없으면 보유분을 마지막 가격으로 정리
+    vwap_exec        [T, T+1h) 봉 VWAP(없으면 직전 봉 값을 이어 씀 -> 보유분 평가·폐지 정리 전용)
+    qv_exec          같은 봉 거래대금(없으면 직전 봉 값 -> 폐지 정리 충격비용 계산 전용)
+    has_exec_bar     [T, T+1h) 체결 봉이 실제로 있었는지(False면 신규 주문·리밸런싱 차단)
+    tradable         [T-24h, T+1h) 안에 봉이 하나라도 있는지. 없으면 보유분을 마지막 관측가로 정리
     fund_factor      (T, T+1일] 정산들의 sum(펀딩비 x 정산 mark / vwap_exec). 롱 비중 w의 펀딩 손익 = -w x fund_factor
     mark_hi_25h/lo   [T, T+1일+1h) mark 1시간봉 최고·최저(원장의 보수적 청산 점검용, 신호에는 쓰지 않음)
 """
@@ -150,8 +150,14 @@ def daily_from_hourly(px: pd.DataFrame, prem: pd.Series, mark: pd.Series, met: p
         vw = out["vwap_exec"]
         f["entry"] = vw.reindex(pd.DatetimeIndex(f["T"])).to_numpy(dtype=float)
         f["ff"] = f["rate"] * f["mark"] / f["entry"]
+        f = f.sort_values("st")
         ff = f.groupby("T")["ff"].sum(min_count=1)
         out["fund_factor"] = ff.reindex(T).fillna(0.0).to_numpy()
+        # 하루 중 정산 순서별 누적 펀딩 극값(오전 지급이 오후 수취에 가려지지 않도록 청산 점검에 사용)
+        f_fin = f.assign(ff0=f["ff"].where(np.isfinite(f["ff"]), 0.0))
+        f_fin["cum"] = f_fin.groupby("T")["ff0"].cumsum()
+        out["fund_cum_max"] = f_fin.groupby("T")["cum"].max().clip(lower=0.0).reindex(T).fillna(0.0).to_numpy()
+        out["fund_cum_min"] = f_fin.groupby("T")["cum"].min().clip(upper=0.0).reindex(T).fillna(0.0).to_numpy()
         out["n_fund_missing_mark"] = f.assign(miss=~np.isfinite(f["ff"])).groupby("T")["miss"].sum().reindex(T).fillna(0).to_numpy()
         # 해석용 캐리: (T-7일, T] 정산 합
         rs = pd.Series(rate, index=pd.DatetimeIndex(st))
@@ -163,6 +169,8 @@ def daily_from_hourly(px: pd.DataFrame, prem: pd.Series, mark: pd.Series, met: p
         out["funding_7d"] = cum_at(T) - cum_at(T - 7 * D)
     else:
         out["fund_factor"] = 0.0
+        out["fund_cum_max"] = 0.0
+        out["fund_cum_min"] = 0.0
         out["n_fund_missing_mark"] = 0
         out["funding_7d"] = np.nan
 

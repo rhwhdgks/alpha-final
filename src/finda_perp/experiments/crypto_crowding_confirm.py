@@ -92,7 +92,7 @@ def control_factors(feat: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp,
     """같은 명단, 상하위 20%, 1일 보유, 비용 전(가격+펀딩) 수익. 관례 방향으로 부호를 맞춘다.
     모멘텀(28일) 계산에 구간 시작 전 가격이 필요해 패널을 40일 앞에서 시작한다(모두 과거 자료)."""
     pan = bt.build_panels(feat, start - pd.Timedelta(days=40), end)
-    base = pan["member"] & (pan["n_bars_24h"] >= P.MIN_HOURLY_BARS_24H) & pan["tradable"]
+    base = pan["member"] & (pan["n_bars_24h"] >= P.MIN_HOURLY_BARS_24H)
     close = pan["close_T"]
     sigs = {
         # daily_portfolios는 신호가 큰 쪽을 숏한다. 관례 방향(괄호)이 되도록 부호를 정한다.
@@ -101,12 +101,23 @@ def control_factors(feat: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp,
         "size": np.log(pan["qv_30d"].where(pan["qv_30d"] > 0)),               # (작은 코인 롱, 큰 코인 숏)
         "carry": pan["funding_7d"],                                          # (펀딩 낮은 코인 롱, 높은 코인 숏)
     }
+    trad_days = pan["tradable"].reindex(days)
     out = {}
     for name, s in sigs.items():
         p = bt.daily_portfolios(s.where(base).reindex(days))
-        w = bt.target_weights(p, 1, pan["tradable"].reindex(days))
+        w = bt.target_weights(p, 1, trad_days)
+        # 메인 전략과 동일하게 체결봉 누락일은 신규 주문을 막고 기존 수량을 이월한다(비용 전 평가)
         a = bt.strategy_arrays(w, pan)
-        out[name] = (a["W"] * a["R"]).sum(axis=1) - (a["W"] * a["F"]).sum(axis=1)
+        w_prev = np.zeros(w.shape[1])
+        r_prev = np.zeros(w.shape[1])
+        net_prev = 0.0
+        rets = np.zeros(len(days))
+        for i in range(len(days)):
+            w_pre = bt.drifted(w_prev, r_prev, net_prev)
+            wi = bt.apply_exec_rules(w_pre, a["W"][i], a["trad"][i], a["has_exec"][i])
+            rets[i] = float(np.dot(wi, a["R"][i]) - np.dot(wi, a["F"][i]))
+            w_prev, r_prev, net_prev = wi, a["R"][i], rets[i]
+        out[name] = rets
     btc = bt.strategy_arrays(pd.DataFrame({"BTCUSDT": 1.0}, index=days), pan)
     out["market_btc"] = btc["R"][:, 0] - btc["F"][:, 0]
     return pd.DataFrame(out, index=days)
@@ -201,40 +212,51 @@ def run(mode: str) -> None:
                            "diff_lower_bounds": dlb, "pass": bool(all(v > 0 for v in dlb.values()))}
 
     # 4) 위험 관리 규칙
-    ind = ext.market_indicators(feat, end)
-    sc = ext.threshold_scale(ind[fit["overlay"]["selected"]]).reindex(days).fillna(1.0)
-    # 변동성 규칙: 직전 기간(탐색) 메인 순수익을 이어 붙여 창을 채운다(모두 과거 자료).
-    prev_net = pd.Series(dtype=float)
-    if mode == "confirm":
-        e_days = pd.date_range(P.EXPLORE_START.floor("D"), P.EXPLORE_END.floor("D"), freq="D", tz="UTC")
-        e_pan = bt.build_panels(feat, P.EXPLORE_START, P.EXPLORE_END)
-        e_w = bt.target_weights(bt.daily_portfolios(bt.signals(e_pan)[ext.MAIN_SIGNAL].reindex(e_days)), ext.MAIN_H,
-                                e_pan["tradable"].reindex(e_days))
-        prev_net = bt.simulate(e_w, e_pan, P.BASE_FEE_SIDE)["net"]
-        saved = pd.read_csv(OUT / "explore_daily_acct_ratio_h7.csv", index_col=0)["net"].to_numpy()
-        assert np.allclose(prev_net.to_numpy(), saved, atol=1e-12), "탐색 메인 순수익이 기록과 다르다"
-    vs = ext.vol_scale(pd.concat([prev_net, main["net"]])).reindex(days).fillna(1.0)
-    const = pd.Series(sc.mean(), index=days)
-    r_rule = ext.scaled_run(w_main, sc, pan)
-    r_vol = ext.scaled_run(w_main, vs, pan)
-    r_const = ext.scaled_run(w_main, const, pan)
-    ov = {"indicator": fit["overlay"]["selected"],
-          "rule": ext.overlay_metrics(r_rule, sc), "vol": ext.overlay_metrics(r_vol, vs),
-          "const": ext.overlay_metrics(r_const, const)}
-    tests = {}
-    for cname, rc in (("vol", r_vol), ("const", r_const)):
-        for b in P.BOOTSTRAP_BLOCKS_DAYS:
-            pt, lb = es_gain_lower_bound(rc["net"].to_numpy(), r_rule["net"].to_numpy(), b)
-            tests[f"{cname}_block{b}"] = {"es95_gain_point_pp": 100 * pt, "lower_bound_pp": 100 * lb}
-    ov["tests"] = tests
-    ov["pass"] = bool(all(v["lower_bound_pp"] > 0 for v in tests.values()))
+    ov_selected = fit["overlay"]["selected"]
+    sc = None
+    if ov_selected is None:
+        ov = {"indicator": None, "skipped": "explore_rejected", "pass": False, "tests": {}}
+        tests = {}
+    else:
+        ind = ext.market_indicators(feat, end)
+        sc = ext.threshold_scale(ind[ov_selected]).reindex(days).fillna(1.0)
+        # 변동성 규칙: 직전 기간(탐색) 메인 순수익을 이어 붙여 창을 채운다(모두 과거 자료, 연속 운용 기준 close_at_end=False).
+        prev_net = pd.Series(dtype=float)
+        if mode == "confirm":
+            e_days = pd.date_range(P.EXPLORE_START.floor("D"), P.EXPLORE_END.floor("D"), freq="D", tz="UTC")
+            e_pan = bt.build_panels(feat, P.EXPLORE_START, P.EXPLORE_END)
+            e_w = bt.target_weights(bt.daily_portfolios(bt.signals(e_pan)[ext.MAIN_SIGNAL].reindex(e_days)), ext.MAIN_H,
+                                    e_pan["tradable"].reindex(e_days))
+            prev_net = bt.simulate(e_w, e_pan, P.BASE_FEE_SIDE, close_at_end=False)["net"]
+            saved_path = OUT / f"explore_daily_{sel['selected_combo']}.csv"
+            if saved_path.exists():
+                saved = pd.read_csv(saved_path, index_col=0)["net"].to_numpy()
+                chk = bt.simulate(e_w, e_pan, P.BASE_FEE_SIDE, close_at_end=True)["net"].to_numpy()
+                assert np.allclose(chk, saved, atol=1e-12), "탐색 메인 순수익이 기록과 다르다"
+        vs = ext.vol_scale(pd.concat([prev_net, main["net"]])).reindex(days).fillna(1.0)
+        const = pd.Series(sc.mean(), index=days)
+        r_rule = ext.scaled_run(w_main, sc, pan)
+        r_vol = ext.scaled_run(w_main, vs, pan)
+        r_const = ext.scaled_run(w_main, const, pan)
+        ov = {"indicator": ov_selected,
+              "rule": ext.overlay_metrics(r_rule, sc), "vol": ext.overlay_metrics(r_vol, vs),
+              "const": ext.overlay_metrics(r_const, const)}
+        tests = {}
+        for cname, rc in (("vol", r_vol), ("const", r_const)):
+            for b in P.BOOTSTRAP_BLOCKS_DAYS:
+                pt, lb = es_gain_lower_bound(rc["net"].to_numpy(), r_rule["net"].to_numpy(), b)
+                tests[f"{cname}_block{b}"] = {"es95_gain_point_pp": 100 * pt, "lower_bound_pp": 100 * lb}
+        ov["tests"] = tests
+        ov["pass"] = bool(all(v["lower_bound_pp"] > 0 for v in tests.values()))
     result["overlay"] = ov
 
     # 5) 원장
     pas = lg.passive(days)
     led = {}
-    for name, w, oes in (("main_oes", w_main, True), ("main_usdt", w_main, False),
-                         ("overlay_oes", w_main.mul(sc, axis=0), True), ("orderflow_oes", w_comb, True)):
+    ledger_cases = [("main_oes", w_main, True), ("main_usdt", w_main, False), ("orderflow_oes", w_comb, True)]
+    if sc is not None:
+        ledger_cases.insert(2, ("overlay_oes", w_main.mul(sc, axis=0), True))
+    for name, w, oes in ledger_cases:
         L = lg.run_ledger(w, pan, oes=oes)
         L.to_csv(OUT / f"{tag}_ledger_{name}.csv")
         led[name] = lg.ledger_summary(L, pas)

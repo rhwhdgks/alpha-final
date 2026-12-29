@@ -22,31 +22,62 @@ OUT = bt.OUT
 
 
 def simulate_capped(w: pd.DataFrame, pan: dict[str, pd.DataFrame], fee_side: float, aum: float,
-                    cap: float | None) -> pd.DataFrame:
+                    cap: float | None, close_at_end: bool = True) -> pd.DataFrame:
     """bt.simulate와 같되, 코인별 하루 체결 금액을 cap x 1시간 거래대금 이하로 자른다. 못 산 만큼은 버린다."""
     a = bt.strategy_arrays(w, pan)
-    trad = pan["tradable"].reindex(index=w.index, columns=w.columns).fillna(False).to_numpy()
+    trad = a["trad"]
+    has_exec = a["has_exec"]
     rows = []
-    nav = aum
+    nav = float(aum)
     w_prev = np.zeros(w.shape[1])
     r_prev = np.zeros(w.shape[1])
+    net_prev = 0.0
+    last_i = len(w) - 1
     for i, t in enumerate(w.index):
-        w_pre = bt.drifted(w_prev, r_prev)
-        want = a["W"][i] - w_pre
+        if nav <= 0.0:
+            wi = np.zeros(w.shape[1])
+            d = bt.day_step(wi, wi, a["R"][i], a["S"][i], a["Q"][i], a["F"][i], 0.0, fee_side)
+            d["close_fee"] = 0.0
+            d["close_impact"] = 0.0
+            d["close_part_max"] = np.nan
+            rows.append({"T": t, **d, "wanted": 0.0, "gap": 0.0, "target_gross": 0.0, "nav_start": 0.0})
+            w_prev, r_prev, net_prev = wi, np.zeros(w.shape[1]), 0.0
+            continue
+        w_pre = bt.drifted(w_prev, r_prev, net_prev)
+        w_des = np.where(trad[i], a["W"][i], 0.0)
+        want = w_des - w_pre
         if cap is None:
-            wi = a["W"][i].copy()
+            wi = bt.apply_exec_rules(w_pre, w_des, trad[i], has_exec[i])
         else:
-            with np.errstate(invalid="ignore"):
+            with np.errstate(divide="ignore", invalid="ignore"):
                 lim = cap * a["Q"][i] / nav
-            lim = np.where(np.isfinite(lim), lim, 0.0)
+            lim = np.where(np.isfinite(lim) & (lim > 0.0), lim, 0.0)
             done = np.clip(want, -lim, lim)
-            done = np.where(trad[i], done, want)  # 거래할 수 없는 코인은 원래 규칙대로 마지막 가격에 정리
+            # 체결봉이 없는 코인은 신규/리밸런싱 주문을 차단(done=0), 폐지·24h 중단 코인은 마지막 관측가로 정리(-w_pre)
+            done = np.where(~trad[i], -w_pre, np.where(has_exec[i], done, 0.0))
             wi = w_pre + done
         d = bt.day_step(w_pre, wi, a["R"][i], a["S"][i], a["Q"][i], a["F"][i], nav, fee_side)
-        rows.append({"T": t, **d, "wanted": float(np.abs(want).sum()), "gap": float(np.abs(wi - a["W"][i]).sum()),
-                     "target_gross": float(np.abs(a["W"][i]).sum()), "nav_start": nav})
-        nav *= 1.0 + d["net"]
-        w_prev, r_prev = wi, a["R"][i]
+        wanted_turn = float(np.abs(want).sum())
+        if close_at_end and i == last_i:
+            c_turn, c_fee, c_imp, c_pmax = bt.terminal_close_costs(wi, a["R"][i], a["S_end"], a["Q_end"], nav, fee_side)
+            d["fee"] += c_fee
+            d["impact"] += c_imp
+            d["turnover"] += c_turn
+            d["net"] -= c_fee + c_imp
+            wanted_turn += c_turn
+            d["close_fee"] = c_fee
+            d["close_impact"] = c_imp
+            d["close_part_max"] = c_pmax
+        else:
+            d["close_fee"] = 0.0
+            d["close_impact"] = 0.0
+            d["close_part_max"] = np.nan
+        if d["net"] <= -1.0:
+            d["net"] = -1.0
+        rows.append({"T": t, **d, "wanted": wanted_turn, "gap": float(np.abs(wi - w_des).sum()),
+                     "target_gross": float(np.abs(w_des).sum()), "nav_start": nav})
+        nav = max(nav * (1.0 + d["net"]), 0.0)
+        w_prev, r_prev, net_prev = wi, a["R"][i], d["net"]
     return pd.DataFrame(rows).set_index("T")
 
 

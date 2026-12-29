@@ -123,25 +123,37 @@ def life_table(panel: pd.DataFrame, end_of_data: pd.Timestamp) -> pd.DataFrame:
     return life
 
 
-def stable_price_check(panel: pd.DataFrame) -> pd.Series:
-    """종가가 0.97~1.03 달러 안에 있었던 날의 비율. 0.95 이상이면 스테이블코인으로 본다."""
-    inside = panel["close"].between(0.97, 1.03)
-    return inside.groupby(panel["symbol"]).mean()
+def stable_price_check(panel: pd.DataFrame, as_of: pd.Timestamp | None = None) -> pd.Series:
+    """종가가 0.97~1.03 달러 안에 있었던 날의 비율. 0.95 이상이면 스테이블코인으로 본다.
+    as_of를 주면 해당 시각 이전(date < as_of) 자료만 사용한다(월별 인과 필터)."""
+    sub = panel if as_of is None else panel[panel["date"] < as_of]
+    if sub.empty:
+        return pd.Series(dtype=float)
+    inside = sub["close"].between(0.97, 1.03)
+    return inside.groupby(sub["symbol"]).mean()
 
 
-def build_universe(panel: pd.DataFrame, life: pd.DataFrame, eligible: set[str]) -> pd.DataFrame:
+def build_universe(panel: pd.DataFrame, life: pd.DataFrame, eligible: set[str],
+                   causal_stable: bool = True,
+                   first_month: str = FIRST_MONTH, last_month: str = LAST_MONTH) -> pd.DataFrame:
     qv = panel.pivot(index="date", columns="symbol", values="quote_volume").sort_index()
     qv = qv.reindex(pd.date_range(qv.index.min(), qv.index.max(), freq="D")).fillna(0.0)
     assert MIN_LISTED_DAYS <= LOOKBACK_DAYS
     rows = []
-    for month in pd.date_range(FIRST_MONTH, LAST_MONTH, freq="MS"):
+    for month in pd.date_range(first_month, last_month, freq="MS"):
         start = month - pd.Timedelta(days=LOOKBACK_DAYS)
         window = qv.loc[start: month - pd.Timedelta(days=1)]
         assert len(window) == LOOKBACK_DAYS and window.index[-1] < month  # 그달 첫날 이전 자료만 사용
         vol30 = window.sum()
         # 상장 30일 조건: 직전 30일 모두 거래가 있어야 한다. 재상장 직후 종목과 거래 중단 종목이 빠진다.
         traded_every_day = (window > 0).all()
-        ok = vol30.index.isin(list(eligible)) & traded_every_day.to_numpy()
+        if causal_stable:
+            st_m = stable_price_check(panel, as_of=month)
+            flagged_m = set(st_m.index[st_m >= 0.95])
+            eligible_m = eligible - flagged_m
+        else:
+            eligible_m = eligible
+        ok = vol30.index.isin(list(eligible_m)) & traded_every_day.to_numpy()
         cand = vol30[ok].sort_values(ascending=False)
         top = cand.head(UNIVERSE_SIZE)
         for rank, (sym, v) in enumerate(top.items(), start=1):
@@ -155,12 +167,13 @@ def run_universe(symbols_df: pd.DataFrame) -> None:
     panel = load_daily_panel(cand)
     end_of_data = panel["date"].max()
     life = life_table(panel, end_of_data)
+    # 진단용 전체 기간 요약 비율(실제 월별 유니버스 제외는 build_universe 안에서 date < month 인과 필터로 적용)
     stable = stable_price_check(panel)
     life["stable_share"] = stable
     flagged = life.index[life["stable_share"] >= 0.95].tolist()
-    print(f"일봉 자료 끝: {end_of_data.date()}, 가격으로 추가 확인한 스테이블코인: {flagged}")
-    eligible = set(life.index) - set(flagged)
-    uni = build_universe(panel, life, eligible)
+    print(f"일봉 자료 끝: {end_of_data.date()}, 전체 기간 요약 기준 가격 스테이블 후보: {flagged}")
+    eligible = set(life.index)
+    uni = build_universe(panel, life, eligible, causal_stable=True)
 
     PROC.mkdir(parents=True, exist_ok=True)
     panel.to_csv(PROC / "daily_quote_volume.csv.gz", index=False)
