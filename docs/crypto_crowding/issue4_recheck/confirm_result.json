@@ -1,0 +1,207 @@
+{
+  "mode": "confirm",
+  "period": [
+    "2024-04-01",
+    "2026-10-31"
+  ],
+  "run_at_utc": "2027-01-02T11:30:01.466030+00:00",
+  "main": {
+    "combo": "acct_ratio_h7",
+    "days": 944,
+    "ann_net_pct": 35.78490047068099,
+    "ann_vol_pct": 23.86468637545317,
+    "net_sharpe_annualized": 1.499491755629722,
+    "nw_t_10": 2.46242669341491,
+    "cagr_pct": 39.00204719683524,
+    "max_dd_pct": -23.74925339578946,
+    "ann_price_pct": 19.27783115137682,
+    "ann_funding_pct": 22.082518339596803,
+    "ann_fee_pct": 0.9133496352363748,
+    "ann_impact_pct": 4.662099385056257,
+    "ann_turnover_x": 45.66748176181874,
+    "avg_names_per_side": 27.802436440677965,
+    "days_with_position_pct": 100.0,
+    "participation_median_pct": 0.6509620069730591,
+    "participation_p95_of_daily_max_pct": 272.1762841974143,
+    "mean_daily_net": 0.0009804082320734517,
+    "lower_bounds": {
+      "block5": 0.00032424790534090375,
+      "block30": 0.0003760812235812644
+    },
+    "pass": true
+  },
+  "all12_spa_pvalue": 0.0309,
+  "main_spanning": {
+    "alpha_coef": 0.000691369005852358,
+    "momentum_coef": 0.28955472988718495,
+    "reversal_coef": 0.06206252599258447,
+    "size_coef": -0.007275293006406653,
+    "carry_coef": 0.05707594586129918,
+    "market_btc_coef": -0.048758248820328795,
+    "alpha_nw_t": 1.9774626664796116,
+    "momentum_nw_t": 7.44963876404001,
+    "reversal_nw_t": 1.454036747585679,
+    "size_nw_t": -0.09974928242653384,
+    "carry_nw_t": 1.0265963140893153,
+    "market_btc_nw_t": -2.4969977790698827,
+    "alpha_ann_pct": 25.234968713611067,
+    "r2": 0.19419490576854492
+  },
+  "main_stress_ann_net_pct": 34.46754316653821,
+  "main_by_year_ann_pct": {
+    "2024": 22.838242237446387,
+    "2025": 34.358726124704795,
+    "2026": 49.20886313653898
+  },
+  "main_btc_beta": -0.09587062646945888,
+  "orderflow": {
+    "combined": {
+      "days": 944,
+      "ann_net_pct": 25.34879656291502,
+      "ann_vol_pct": 16.86689088278599,
+      "net_sharpe_annualized": 1.5028730984905754,
+      "nw_t_10": 2.423813458575795,
+      "cagr_pct": 27.030521185276225,
+      "max_dd_pct": -11.013430101736821,
+      "ann_price_pct": 24.15055266841598,
+      "ann_funding_pct": 10.056595665315447,
+      "ann_fee_pct": 1.6378368194636308,
+      "ann_impact_pct": 7.220514951352783,
+      "ann_turnover_x": 81.89184097318156,
+      "avg_names_per_side": 43.52542372881356,
+      "days_with_position_pct": 100.0,
+      "participation_median_pct": 0.7564590861175282,
+      "participation_p95_of_daily_max_pct": 309.50702367169515
+    },
+    "diff_ann_pct": -10.436103907765975,
+    "diff_lower_bounds": {
+      "block5": -0.0008930634923786852,
+      "block30": -0.0008608184915424717
+    },
+    "pass": false
+  },
+  "overlay": {
+    "indicator": "market_premium",
+    "rule": {
+      "es95_pct": 2.5652792398528494,
+      "ann_net_pct": 33.60158167286904,
+      "sharpe": 1.4616515207845608,
+      "max_dd_pct": -20.704651550603447,
+      "avg_scale": 0.9454449152542372,
+      "cut_days_pct": 10.911016949152543
+    },
+    "vol": {
+      "es95_pct": 2.5052304856879353,
+      "ann_net_pct": 34.5208847953729,
+      "sharpe": 1.5300961234427013,
+      "max_dd_pct": -23.364964129491227,
+      "avg_scale": 0.923728813559322,
+      "cut_days_pct": 15.254237288135593
+    },
+    "const": {
+      "es95_pct": 2.5141437107747358,
+      "ann_net_pct": 34.008855508368484,
+      "sharpe": 1.5073409058333338,
+      "max_dd_pct": -22.568462374714183,
+      "avg_scale": 0.9454449152542371,
+      "cut_days_pct": 100.0
+    },
+    "tests": {
+      "vol_block5": {
+        "es95_gain_point_pp": -0.060048754164914245,
+        "lower_bound_pp": -0.20612509721301334
+      },
+      "vol_block30": {
+        "es95_gain_point_pp": -0.060048754164914245,
+        "lower_bound_pp": -0.19351250877067483
+      },
+      "const_block5": {
+        "es95_gain_point_pp": -0.05113552907811403,
+        "lower_bound_pp": -0.1197250348407379
+      },
+      "const_block30": {
+        "es95_gain_point_pp": -0.05113552907811403,
+        "lower_bound_pp": -0.11789368292630835
+      }
+    },
+    "pass": false
+  },
+  "ledger": {
+    "main_oes": {
+      "cagr_pct": 43.87246925236352,
+      "passive_cagr_pct": 3.989849908049914,
+      "diff_vs_passive_pp": 39.88261934431361,
+      "max_dd_pct": -22.992041454778068,
+      "liquidations": 0,
+      "min_margin_ratio_worst": 1.1484735103119745,
+      "strategy_pnl_pct_of_aum": 169.2027537212416,
+      "cost_pct_of_aum": 26.85420069854681,
+      "interest_pct_of_aum": 14.104025970624614,
+      "custody_pct_of_aum": 0.2532811698704355,
+      "avg_cash_pct": 5.089619345692445,
+      "min_cash_pct": -3.1162869975214407,
+      "avg_pledged_pct": 25.38379365951237,
+      "avg_margin_need_pct": 24.876817447590504,
+      "effective_leverage": 4.0,
+      "exchange_min_binds_days_pct": 0.0,
+      "cut_pct_of_target": 0.0
+    },
+    "main_usdt": {
+      "cagr_pct": 42.352158466911675,
+      "passive_cagr_pct": 3.989849908049914,
+      "diff_vs_passive_pp": 38.362308558861756,
+      "max_dd_pct": -23.19322805104893,
+      "liquidations": 0,
+      "min_margin_ratio_worst": 1.6735661502280716,
+      "strategy_pnl_pct_of_aum": 165.73977786499933,
+      "cost_pct_of_aum": 26.0610526076922,
+      "interest_pct_of_aum": 9.57730263420976,
+      "custody_pct_of_aum": 0.0,
+      "avg_cash_pct": 34.805470916071855,
+      "min_cash_pct": 4.9937299137385995,
+      "avg_pledged_pct": 0.0,
+      "avg_margin_need_pct": 24.848309444969413,
+      "effective_leverage": 4.0,
+      "exchange_min_binds_days_pct": 0.0,
+      "cut_pct_of_target": 0.11459913385312186
+    },
+    "overlay_oes": {
+      "cagr_pct": 41.01194749001191,
+      "passive_cagr_pct": 3.989849908049914,
+      "diff_vs_passive_pp": 37.022097581962,
+      "max_dd_pct": -19.830701918605186,
+      "liquidations": 0,
+      "min_margin_ratio_worst": 1.142885227040121,
+      "strategy_pnl_pct_of_aum": 162.0293774807826,
+      "cost_pct_of_aum": 32.66794680286583,
+      "interest_pct_of_aum": 14.108679387738329,
+      "custody_pct_of_aum": 0.23807916488355324,
+      "avg_cash_pct": 5.090352360277295,
+      "min_cash_pct": -3.1174193309186893,
+      "avg_pledged_pct": 24.00033944478392,
+      "avg_margin_need_pct": 23.52589810671318,
+      "effective_leverage": 4.0,
+      "exchange_min_binds_days_pct": 0.0,
+      "cut_pct_of_target": 0.0
+    },
+    "orderflow_oes": {
+      "cagr_pct": 31.41864346507106,
+      "passive_cagr_pct": 3.989849908049914,
+      "diff_vs_passive_pp": 27.428793557021148,
+      "max_dd_pct": -10.825647037707553,
+      "liquidations": 0,
+      "min_margin_ratio_worst": 1.0870052477151149,
+      "strategy_pnl_pct_of_aum": 125.34167334753921,
+      "cost_pct_of_aum": 35.3746299160157,
+      "interest_pct_of_aum": 12.933500290166126,
+      "custody_pct_of_aum": 0.18702610052143703,
+      "avg_cash_pct": 5.449458336370777,
+      "min_cash_pct": -0.5689115893816263,
+      "avg_pledged_pct": 20.764926762275635,
+      "avg_margin_need_pct": 20.364220585645995,
+      "effective_leverage": 4.0,
+      "exchange_min_binds_days_pct": 0.0,
+      "cut_pct_of_target": 0.0
+    }
+  }
+}
